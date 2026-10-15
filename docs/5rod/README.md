@@ -241,6 +241,9 @@ establish production speed. Their scope is recorded in [edit recovery](edit-reco
 
 ## Playback and export acceptance targets
 
+The active-preview calibration policy and its source-linked stall evidence are described in
+[backend calibration during previews](preview-backend-calibration.md).
+
 Timewarp's optional processing of earlier effects is described in
 [retiming input processing](retiming-inputs.md), including its compatibility default and
 additional work when the preceding stack is expensive.

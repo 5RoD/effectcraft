@@ -167,3 +167,105 @@ fn auto_pick_follows_changing_costs() {
     assert!(pick.stats(AutoKey::new(ItemId(7), 1.0, true)).is_none());
     assert!(pick.stats(AutoKey::new(ItemId(7), 0.5, false)).is_none());
 }
+
+#[test]
+fn preview_defers_losing_cpu_calibration_and_resumes_it_when_paused() {
+    let key = AutoKey::new(ItemId(7), 1.0, true);
+    for warmed in [false, true] {
+        let pick = AutoPick::default();
+        if warmed {
+            for _ in 0..AutoPick::WARMUP {
+                pick.record(key, false, 50.0);
+                pick.record(key, true, 2.0);
+            }
+        }
+        // Several reprobe periods of visible video must not insert an expensive CPU frame.
+        for _ in 0..3 * AutoPick::REPROBE {
+            assert!(pick.choose_for_preview(key));
+            pick.record(key, true, 2.0);
+        }
+        for _ in 0..AutoPick::REPROBE + 2 * AutoPick::WARMUP {
+            let gpu = pick.choose(key);
+            pick.record(key, gpu, if gpu { 2.0 } else { 50.0 });
+        }
+        assert!(pick.stats(key).unwrap().cpu_frames >= AutoPick::WARMUP, "paused work still measures both paths");
+        for _ in 0..3 * AutoPick::REPROBE {
+            assert!(pick.choose_for_preview(key));
+            pick.record(key, true, 2.0);
+        }
+    }
+}
+
+#[test]
+fn preview_retains_known_cpu_winners_and_recovers_after_gpu_declines() {
+    let key = AutoKey::new(ItemId(7), 1.0, true);
+    let pick = AutoPick::default();
+    for _ in 0..AutoPick::WARMUP {
+        pick.record(key, false, 1.0);
+        pick.record(key, true, 20.0);
+    }
+    let mut cpu = 0;
+    for _ in 0..2 * AutoPick::REPROBE {
+        let gpu = pick.choose_for_preview(key);
+        cpu += usize::from(!gpu);
+        pick.record(key, gpu, if gpu { 20.0 } else { 1.0 });
+    }
+    assert!(cpu >= 90, "a measured faster CPU still wins: {cpu} frames");
+    assert!(cpu < 2 * AutoPick::REPROBE as usize, "GPU recovery probes remain available");
+
+    let pick = AutoPick::default();
+    pick.declined(key);
+    assert!(!pick.choose_for_preview(key), "a declined GPU must fall back");
+    let mut last_gpu = 0;
+    for frame in 0..240 {
+        let gpu = pick.choose_for_preview(key);
+        pick.record(key, gpu, if gpu { 1.0 } else { 5.0 });
+        if frame >= 190 && gpu {
+            last_gpu += 1;
+        }
+    }
+    assert_eq!(last_gpu, 50, "successful GPU probes recover without stopping playback");
+}
+
+#[test]
+fn preview_adapts_to_real_gpu_slowdowns_and_later_recovery() {
+    let key = AutoKey::new(ItemId(7), 1.0, true);
+    let pick = AutoPick::default();
+    for _ in 0..AutoPick::WARMUP {
+        pick.record(key, false, 5.0);
+        pick.record(key, true, 1.0);
+    }
+    let mut late_cpu = 0;
+    for frame in 0..100 {
+        let gpu = pick.choose_for_preview(key);
+        pick.record(key, gpu, if gpu { 100.0 } else { 5.0 });
+        if frame >= 50 && !gpu {
+            late_cpu += 1;
+        }
+    }
+    assert!(late_cpu >= 47, "real GPU costs still move work to the CPU");
+    let mut late_gpu = 0;
+    for frame in 0..300 {
+        let gpu = pick.choose_for_preview(key);
+        pick.record(key, gpu, if gpu { 0.5 } else { 5.0 });
+        if frame >= 250 && gpu {
+            late_gpu += 1;
+        }
+    }
+    assert_eq!(late_gpu, 50, "recovery follows improved GPU measurements");
+}
+
+#[test]
+fn preview_policy_does_not_change_readback_backend_calibration() {
+    let key = AutoKey::new(ItemId(7), 1.0, false);
+    let normal = AutoPick::default();
+    let preview = AutoPick::default();
+    for _ in 0..200 {
+        let a = normal.choose(key);
+        let b = preview.choose_for_preview(key);
+        assert_eq!(a, b);
+        for pick in [&normal, &preview] {
+            pick.record(key, a, if a { 2.0 } else { 50.0 });
+        }
+    }
+}

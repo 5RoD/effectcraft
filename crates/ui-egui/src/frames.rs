@@ -141,6 +141,8 @@ pub struct Playhead {
     pub end: i64,
     pub step: i64,
     pub looping: bool,
+    /// Cache Before Playback is still preparing frames, without a display deadline.
+    pub caching: bool,
 }
 
 impl Playhead {
@@ -1376,6 +1378,13 @@ impl Worker {
         }
     }
 
+    /// The active preview must not wait on a losing CPU calibration frame. Keep normal
+    /// calibration for paused/precache work and other compositions or render settings.
+    fn choose_auto_gpu(&self, pick: &effectcraft_engine::render::AutoPick, auto: effectcraft_engine::render::AutoKey, key: &FrameKey) -> bool {
+        let playing = self.cache.lock().map(|c| c.playhead.is_some_and(|p| !p.caching && p.series.same_series(key))).unwrap_or(false);
+        if playing { pick.choose_for_preview(auto) } else { pick.choose(auto) }
+    }
+
     /// Render a frame; `gpu: false` keeps it off the GPU compositor.
     fn render_job(&self, job: &Job, gpu: bool) -> Result<FrameImage, String> {
         let footage = job.footage();
@@ -1399,7 +1408,7 @@ impl Worker {
             // The browser cannot wait for the GPU to time it (and its CPU path is slow): always
             // the GPU there.
             let auto = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true) };
-            if auto.is_none_or(|(p, key)| p.choose(key)) {
+            if auto.is_none_or(|(p, key)| self.choose_auto_gpu(p, key, &job.key)) {
                 let t0 = web_time::Instant::now();
                 match g.within_memory(|| g.render_display(&r, job.comp, job.t)) {
                     Ok(Some(f)) => {
@@ -1999,7 +2008,35 @@ mod tests {
     }
 
     fn playhead(cur: i64, looping: bool) -> Playhead {
-        Playhead { series: key(1, 0, 0), cur, start: 0, end: 99, step: 1, looping }
+        Playhead { series: key(1, 0, 0), cur, start: 0, end: 99, step: 1, looping, caching: false }
+    }
+
+    #[test]
+    fn only_active_playback_of_the_matching_series_defers_cpu_calibration() {
+        use effectcraft_engine::render::{AutoKey, AutoPick};
+        let frames = Frames::default();
+        let worker = frames.worker();
+        let auto = AutoKey::new(ItemId(1), 1.0, true);
+        for (head, expected_gpu) in [
+            (Some(playhead(0, true)), true),
+            (Some(Playhead { caching: true, ..playhead(0, true) }), false),
+            (Some(Playhead { series: key(2, 0, 0), ..playhead(0, true) }), false),
+            (Some(Playhead { series: key(1, 0, 3), ..playhead(0, true) }), false),
+            (None, false),
+        ] {
+            let pick = AutoPick::default();
+            for _ in 0..AutoPick::WARMUP {
+                pick.record(auto, false, 50.0);
+                pick.record(auto, true, 2.0);
+            }
+            // The next ordinary selection deliberately measures the slower CPU.
+            for _ in 0..AutoPick::REPROBE {
+                assert!(pick.choose(auto));
+                pick.record(auto, true, 2.0);
+            }
+            frames.set_playhead(head);
+            assert_eq!(worker.choose_auto_gpu(&pick, auto, &key(1, 10, 0)), expected_gpu, "{head:?}");
+        }
     }
 
     /// #595: a playing preview's cache is full. The frames just ahead of the playhead were

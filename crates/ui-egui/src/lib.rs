@@ -1194,7 +1194,15 @@ impl EffectcraftApp {
         let mut queued = self.frames.inflight();
         let series = self.frame_series(cid, scale);
         // The preview's position orders prefetch and eviction (#595).
-        let playhead = plan.filter(|p| p.video).map(|p| frames::Playhead { series, cur, start: p.start, end: p.end, step: p.step, looping: p.looping });
+        let playhead = plan.filter(|p| p.video).map(|p| frames::Playhead {
+            series,
+            cur,
+            start: p.start,
+            end: p.end,
+            step: p.step,
+            looping: p.looping,
+            caching: self.playback.caching,
+        });
         self.frames.set_playhead(playhead);
         if self.playback.caching
             && let Some(p) = plan

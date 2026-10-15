@@ -9,7 +9,8 @@
 //! the CPU and GPU frame times and renders on the faster one. Each side is warmed up first
 //! (its first frame, with layer cache misses and texture uploads, is not counted; the fastest of
 //! the next ones starts the average), and the slower side is re-measured every
-//! [`AutoPick::REPROBE`] frames so the choice follows the comp as it changes.
+//! [`AutoPick::REPROBE`] frames so the choice follows the comp as it changes. Active viewer
+//! playback defers losing-CPU calibration frames until paused or caching before playback.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -69,11 +70,30 @@ impl AutoPick {
 
     /// Render the frame for `key` on the GPU?
     pub fn choose(&self, key: AutoKey) -> bool {
+        self.choose_with(key, false)
+    }
+
+    /// Choose for a display frame needed during active playback. A known faster GPU (or an
+    /// uncalibrated one) does not yield a visible frame to CPU exploration. Real frame timings
+    /// still update the choice; a known faster CPU and GPU decline/recovery retain their usual
+    /// behavior. Paused, cache-before-playback and readback callers use normal calibration.
+    pub fn choose_for_preview(&self, key: AutoKey) -> bool {
+        self.choose_with(key, key.display)
+    }
+
+    fn choose_with(&self, key: AutoKey, preview: bool) -> bool {
         let Ok(mut m) = self.stats.lock() else { return true };
         if m.len() > Self::MAX_KEYS && !m.contains_key(&key) {
             m.clear();
         }
         let s = m.entry(key).or_default();
+        let gpu_faster = match (s.gpu_ms, s.cpu_ms) {
+            (Some(g), Some(c)) => c >= g * Self::MARGIN,
+            (g, _) => g.is_some(),
+        };
+        if preview && !s.declined && (s.cpu_ms.is_none() || gpu_faster) {
+            return true;
+        }
         // Warm up both sides, alternating, GPU first.
         let gpu_warm = s.declined || s.gpu_frames >= Self::WARMUP;
         if !gpu_warm && s.gpu_frames <= s.cpu_frames {
@@ -82,10 +102,6 @@ impl AutoPick {
         if s.cpu_frames < Self::WARMUP {
             return false;
         }
-        let gpu_faster = match (s.gpu_ms, s.cpu_ms) {
-            (Some(g), Some(c)) => c >= g * Self::MARGIN,
-            (g, _) => g.is_some(),
-        };
         // Periodically re-measure the slower side.
         if s.since_probe >= Self::REPROBE {
             s.since_probe = 0;
