@@ -767,16 +767,42 @@ fn display_timing_is_deferred_and_bounded_until_gpu_poll() {
     g.auto.choose_for_preview(key);
     g.ctx.queue.submit([]);
     assert!(g.record_display_timing(key, web_time::Instant::now()));
-    assert!(!g.record_display_timing(key, web_time::Instant::now()), "at most one timing callback may be pending");
+    assert!(g.record_display_timing(key, web_time::Instant::now()));
+    assert!(!g.record_display_timing(key, web_time::Instant::now()), "at most two completion callbacks may be pending");
     assert_eq!(g.auto.stats(key).unwrap().gpu_frames, 0, "registration itself must not wait for completion");
     g.wait(); // The test host polls; the production host submits/presents normally.
-    assert_eq!(g.auto.stats(key).unwrap().gpu_frames, 1);
+    assert_eq!(g.auto.stats(key).unwrap().gpu_frames, 2);
     g.ctx.queue.submit([]);
     assert!(g.record_display_timing(key, web_time::Instant::now()), "completion releases the sample slot");
     g.wait();
     let stats = g.auto.stats(key).unwrap();
-    assert_eq!(stats.gpu_frames, 2);
+    assert_eq!(stats.gpu_frames, 3);
     assert!(stats.gpu_ms.is_some_and(|ms| ms.is_finite() && ms >= 0.0));
+}
+
+#[test]
+fn display_capacity_polls_only_when_fast_or_slow_submission_credit_is_exhausted() {
+    use std::sync::atomic::Ordering;
+    let Some(g) = gpu() else { return };
+    for (id, cost, capacity) in [(9_100_003, None, 1), (9_100_004, Some(40.0), 1), (9_100_005, Some(4.0), 2)] {
+        let key = effectcraft_render::AutoKey::new(ItemId(id), 1.0, true);
+        g.auto.choose_for_preview(key);
+        if let Some(cost) = cost {
+            for _ in 0..2 {
+                g.auto.record(key, true, cost);
+            }
+        }
+        assert_eq!(g.display_capacity(key), capacity);
+        g.ctx.queue.submit([]);
+        assert!(g.record_display_timing(key, web_time::Instant::now()));
+        if capacity == 2 {
+            g.wait_for_display_capacity(key);
+            assert_eq!(g.display_frames_pending.load(Ordering::Acquire), 1, "spare credit must not force a completion wait");
+            assert!(g.record_display_timing(key, web_time::Instant::now()));
+        }
+        g.wait_for_display_capacity(key);
+        assert_eq!(g.display_frames_pending.load(Ordering::Acquire), 0, "full capacity must drain submitted work before another frame");
+    }
 }
 
 #[test]

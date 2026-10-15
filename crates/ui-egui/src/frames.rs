@@ -1322,7 +1322,19 @@ impl Worker {
             }
         }
         if let Some(ctx) = &self.ctx {
-            ctx.request_repaint();
+            let needed = urgent
+                || self
+                    .cache
+                    .lock()
+                    .map(|c| c.playhead.is_none_or(|p| p.caching || !p.series.same_series(&key) || p.ahead(&key).is_some_and(|distance| distance <= 1)))
+                    .unwrap_or(true);
+            if needed {
+                ctx.request_repaint();
+            } else {
+                // Far-future prefetch only needs a cache-progress refresh. The preview's
+                // existing wall-clock deadline still schedules its next visible frame.
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
         }
     }
 
@@ -1369,8 +1381,18 @@ impl Worker {
         r.cache = Some(&job.src.layer_cache);
         r.accel = Some(g as &dyn effectcraft_engine::render::Accelerator);
         r.active_accel()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let key = effectcraft_engine::render::AutoKey::new(job.comp, job.opts.scale, true);
+        #[cfg(not(target_arch = "wasm32"))]
+        g.wait_for_display_capacity(key);
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = web_time::Instant::now();
         match g.within_memory(|| g.render_display(&r, job.comp, job.t)) {
-            Ok(f) => diagnostics.result(f).ok().flatten().map(|f| FrameImage::Gpu(Arc::new(f))),
+            Ok(f) => diagnostics.result(f).ok().flatten().map(|f| {
+                #[cfg(not(target_arch = "wasm32"))]
+                g.record_display_timing(key, started);
+                FrameImage::Gpu(Arc::new(f))
+            }),
             Err(e) => {
                 self.gpu_attempt_failed(g, &e);
                 None
@@ -1412,6 +1434,13 @@ impl Worker {
             // the GPU there.
             let auto = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true) };
             if auto.is_none_or(|(p, key)| self.choose_auto_gpu(p, key, &job.key)) {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((_, key)) = auto {
+                    g.wait_for_display_capacity(key);
+                    if g.context().check_health().is_err() {
+                        return self.render_job(job, false);
+                    }
+                }
                 let t0 = web_time::Instant::now();
                 match g.within_memory(|| g.render_display(&r, job.comp, job.t)) {
                     Ok(Some(f)) => {
@@ -2045,6 +2074,40 @@ mod tests {
             }
             frames.set_playhead(head);
             assert_eq!(worker.choose_auto_gpu(&pick, auto, &key(1, 10, 0)), expected_gpu, "{head:?}");
+        }
+    }
+
+    #[test]
+    fn future_prefetch_completion_coalesces_repaints_but_needed_frames_wake_immediately() {
+        use std::time::Duration;
+        let ctx = egui::Context::default();
+        let frames = Frames { ctx: Some(ctx.clone()), ..Frames::default() };
+        let worker = frames.worker();
+        let mut time = 0.0;
+        for (head, key, urgent, immediate) in [
+            (Some(playhead(10, false)), key(1, 12, 0), false, false),
+            (Some(playhead(10, false)), key(1, 9, 0), false, false),
+            (Some(playhead(10, false)), key(1, 10, 0), false, true),
+            (Some(playhead(10, false)), key(1, 11, 0), false, true),
+            (Some(playhead(10, false)), key(1, 12, 0), true, true),
+            (Some(playhead(10, false)), key(2, 12, 0), false, true),
+            (Some(Playhead { caching: true, ..playhead(10, false) }), key(1, 12, 0), false, true),
+            (None, key(1, 12, 0), false, true),
+        ] {
+            frames.set_playhead(head);
+            // Consume egui's initial/repeated immediate repaint requests before each case.
+            for _ in 0..6 {
+                time += 1.0 / 60.0;
+                let _ = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_| {});
+            }
+            time += 1.0 / 60.0;
+            let output = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_| worker.release(key, urgent));
+            let delay = output.viewport_output.get(&egui::ViewportId::ROOT).unwrap().repaint_delay;
+            if immediate {
+                assert!(delay.is_zero(), "needed frame {key:?} must wake the viewer immediately: {delay:?}");
+            } else {
+                assert!(delay >= Duration::from_millis(50), "future frame {key:?} must not trigger a redraw storm: {delay:?}");
+            }
         }
     }
 

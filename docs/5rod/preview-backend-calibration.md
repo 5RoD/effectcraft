@@ -19,16 +19,27 @@ work for another series, readback rendering and export retain normal calibration
 uses the existing render pool and timing history; no additional worker threads or caches
 are introduced.
 
-Active preview GPU timing uses a bounded completion callback rather than waiting on the
-frame worker. At most one timing sample is pending per shared compositor. The normal host
+Native display GPU timing uses bounded completion callbacks rather than waiting after every
+active playback frame. At most two completion callbacks are pending per shared compositor. The normal host
 submissions/polling deliver the callback, as described by
 [`Queue::on_submitted_work_done`](https://docs.rs/wgpu/30.0.0/wgpu/struct.Queue.html#method.on_submitted_work_done).
 Its elapsed time includes submission, queue and callback-delivery latency; it is not an
 isolated GPU kernel measurement. Paused and precaching timing still waits as before.
+The serial preview frame worker also checks capacity before submitting another display
+frame, including urgent frames. Unknown or slow work keeps one submission outstanding;
+measured work faster than one 60 Hz UI frame (about 16.67 ms) permits two. When capacity is
+full, the worker drains completed work before preparing another frame. This provides
+backpressure for GPU-heavy effects while allowing CPU preparation and fast GPU work to
+overlap. It introduces no additional worker threads.
 Weak device/profiler owners avoid retaining a closing compositor. Reset, bounded-history
 replacement and GPU decline invalidate earlier samples, so late completions cannot restore
 old measurements or clear a newer failure. Existing scoped allocation checks and the host's
 GPU retirement handling still govern frame publication.
+
+Completions of live prefetch frames farther ahead than the next frame coalesce their cache
+progress repaint request over 100 ms. The preview's existing display deadlines continue
+to schedule visible frames. Urgent, current, next, paused, precaching and other-series
+completions retain immediate repaint requests.
 
 An uncalibrated preview initially favors an eligible GPU. CPU calibration resumes when
 paused or preparing a cached preview. This trades a comparison during playback for a
@@ -46,3 +57,9 @@ wait. Its three alternating 1440p120 comparisons regressed median cadence from 1
 memory. Its p99 hold improved from 27.23 to 24.86 ms, while p95 worsened. It was not accepted
 for installation. The completion-callback revision requires a new full gate and production
 comparison before any speed claim or adoption.
+
+The callback-only revision recovered most average cadence: three paired runs measured
+112.49 → 110.39 frames/s, p99 holds 28.55 → 18.95 ms and approximately 22% lower CPU use.
+A separate full-resolution Bloom interaction diagnostic nevertheless found control replies
+of 149–388 ms against 14–23 ms before it. That revision was also not adopted. Submission
+backpressure and repaint coalescing require new paired cadence and interaction validation.

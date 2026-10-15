@@ -104,9 +104,9 @@ pub struct Gpu {
     ctx: Arc<GpuContext>,
     /// Backend::Auto's per-comp CPU / GPU timings.
     auto: Arc<effectcraft_render::AutoPick>,
-    /// At most one deferred display timing callback per shared compositor.
+    /// Display submissions awaiting completion, bounded by the native preview scheduler.
     #[cfg(not(target_arch = "wasm32"))]
-    display_timing_pending: Arc<std::sync::atomic::AtomicBool>,
+    display_frames_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// (comp, reason) pairs already warned about when the GPU declined a frame.
     declined: Arc<std::sync::Mutex<std::collections::HashSet<(u64, String)>>>,
 }
@@ -144,7 +144,7 @@ impl Gpu {
             ctx: Arc::new(ctx),
             auto: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            display_timing_pending: Default::default(),
+            display_frames_pending: Default::default(),
             declined: Default::default(),
         }
     }
@@ -338,9 +338,26 @@ impl Gpu {
         }
     }
 
-    /// Record a viewer sample when already-submitted work completes, without waiting on the
-    /// frame worker. The host's normal submissions/polling deliver this short callback. Only
-    /// one sample may be pending; weak owners avoid retaining a closing device or profiler.
+    /// The serial preview frame worker may pipeline two fast frames. Slow or uncalibrated
+    /// work keeps one outstanding frame so UI submissions cannot sit behind a long preview
+    /// backlog. Wait only when that capacity is full, before preparing/submitting more work.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn wait_for_display_capacity(&self, key: effectcraft_render::AutoKey) {
+        use std::sync::atomic::Ordering;
+        if self.display_frames_pending.load(Ordering::Acquire) >= self.display_capacity(key) {
+            self.wait();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn display_capacity(&self, key: effectcraft_render::AutoKey) -> usize {
+        // One 60 Hz UI frame is a conservative threshold for allowing a second submission.
+        if self.auto.stats(key).and_then(|s| s.gpu_ms).is_some_and(|ms| ms < 1000.0 / 60.0) { 2 } else { 1 }
+    }
+
+    /// Track a submitted viewer frame and sample its completion without a worker wait. The
+    /// caller uses wait_for_display_capacity before submission; this tracking queue also has
+    /// a hard two-callback bound. Weak owners avoid retaining a closing device or profiler.
     /// Elapsed time includes submission/queue and callback delivery, not just GPU kernels.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn record_display_timing(&self, key: effectcraft_render::AutoKey, started: web_time::Instant) -> bool {
@@ -348,18 +365,27 @@ impl Gpu {
         if self.ctx.check_health().is_err() {
             return false;
         }
-        let Some(epoch) = self.auto.timing_epoch() else { return false };
-        if self.display_timing_pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return false;
+        let epoch = self.auto.timing_epoch();
+        let mut count = self.display_frames_pending.load(Ordering::Acquire);
+        loop {
+            if count >= 2 {
+                return false;
+            }
+            match self.display_frames_pending.compare_exchange_weak(count, count.saturating_add(1), Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(current) => count = current,
+            }
         }
-        let (context, auto, pending) = (Arc::downgrade(&self.ctx), Arc::downgrade(&self.auto), self.display_timing_pending.clone());
+        let (context, auto, pending) = (Arc::downgrade(&self.ctx), Arc::downgrade(&self.auto), self.display_frames_pending.clone());
         self.ctx.queue.on_submitted_work_done(move || {
-            if let (Some(context), Some(auto)) = (context.upgrade(), auto.upgrade())
+            if let (Some(context), Some(auto), Some(epoch)) = (context.upgrade(), auto.upgrade(), epoch)
                 && context.check_health().is_ok()
             {
                 auto.record_deferred(key, &epoch, started.elapsed().as_secs_f64() * 1000.0);
             }
-            pending.store(false, Ordering::Release);
+            // Each accepted registration owns one increment and its FnOnce callback removes
+            // it once. The count is never reset, including on history reset/device retirement.
+            pending.fetch_sub(1, Ordering::AcqRel);
         });
         true
     }
