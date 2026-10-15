@@ -1381,8 +1381,11 @@ impl Worker {
     /// The active preview must not wait on a losing CPU calibration frame. Keep normal
     /// calibration for paused/precache work and other compositions or render settings.
     fn choose_auto_gpu(&self, pick: &effectcraft_engine::render::AutoPick, auto: effectcraft_engine::render::AutoKey, key: &FrameKey) -> bool {
-        let playing = self.cache.lock().map(|c| c.playhead.is_some_and(|p| !p.caching && p.series.same_series(key))).unwrap_or(false);
-        if playing { pick.choose_for_preview(auto) } else { pick.choose(auto) }
+        if self.live_preview(key) { pick.choose_for_preview(auto) } else { pick.choose(auto) }
+    }
+
+    fn live_preview(&self, key: &FrameKey) -> bool {
+        self.cache.lock().map(|c| c.playhead.is_some_and(|p| !p.caching && p.series.same_series(key))).unwrap_or(false)
     }
 
     /// Render a frame; `gpu: false` keeps it off the GPU compositor.
@@ -1416,12 +1419,18 @@ impl Worker {
                             return self.render_job(job, false);
                         }
                         if let Some((p, key)) = auto {
-                            // Time the GPU's work, not just its recording.
-                            g.wait();
-                            if g.context().check_health().is_err() {
-                                return self.render_job(job, false);
+                            if self.live_preview(&job.key) {
+                                // GPU queue order makes the texture safe to present without a
+                                // worker wait. Keep real completion timing, sampled and bounded.
+                                #[cfg(not(target_arch = "wasm32"))]
+                                g.record_display_timing(key, t0);
+                            } else {
+                                g.wait();
+                                if g.context().check_health().is_err() {
+                                    return self.render_job(job, false);
+                                }
+                                p.record(key, true, t0.elapsed().as_secs_f64() * 1000.0);
                             }
-                            p.record(key, true, t0.elapsed().as_secs_f64() * 1000.0);
                         }
                         return Ok(FrameImage::Gpu(Arc::new(f)));
                     }

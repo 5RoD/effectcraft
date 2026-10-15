@@ -13,7 +13,7 @@
 //! playback defers losing-CPU calibration frames until paused or caching before playback.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use effectcraft_project::ItemId;
 
@@ -52,7 +52,13 @@ pub struct AutoStats {
 /// accelerator, see [`Accelerator::auto_pick`](crate::Accelerator::auto_pick)).
 #[derive(Default)]
 pub struct AutoPick {
-    stats: Mutex<HashMap<AutoKey, AutoStats>>,
+    stats: Mutex<History>,
+}
+
+#[derive(Default)]
+struct History {
+    epoch: Arc<()>,
+    entries: HashMap<AutoKey, AutoStats>,
 }
 
 impl AutoPick {
@@ -83,10 +89,11 @@ impl AutoPick {
 
     fn choose_with(&self, key: AutoKey, preview: bool) -> bool {
         let Ok(mut m) = self.stats.lock() else { return true };
-        if m.len() > Self::MAX_KEYS && !m.contains_key(&key) {
-            m.clear();
+        if m.entries.len() > Self::MAX_KEYS && !m.entries.contains_key(&key) {
+            m.entries.clear();
+            m.epoch = Arc::default();
         }
-        let s = m.entry(key).or_default();
+        let s = m.entries.entry(key).or_default();
         let gpu_faster = match (s.gpu_ms, s.cpu_ms) {
             (Some(g), Some(c)) => c >= g * Self::MARGIN,
             (g, _) => g.is_some(),
@@ -118,8 +125,29 @@ impl AutoPick {
     /// the average (a stall of the machine does not flip the choice for a whole re-probe
     /// period).
     pub fn record(&self, key: AutoKey, gpu: bool, ms: f64) {
+        self.record_for_epoch(key, gpu, ms, None);
+    }
+
+    /// Identity of the current calibration history for a deferred completion callback.
+    pub fn timing_epoch(&self) -> Option<Arc<()>> {
+        self.stats.lock().ok().map(|m| m.epoch.clone())
+    }
+
+    /// Record completed GPU work only if its history has not been reset or declined since
+    /// submission. An old completion must not resurrect timings or clear a newer decline.
+    pub fn record_deferred(&self, key: AutoKey, epoch: &Arc<()>, ms: f64) {
+        self.record_for_epoch(key, true, ms, Some(epoch));
+    }
+
+    fn record_for_epoch(&self, key: AutoKey, gpu: bool, ms: f64, epoch: Option<&Arc<()>>) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
         let Ok(mut m) = self.stats.lock() else { return };
-        let s = m.entry(key).or_default();
+        if epoch.is_some_and(|epoch| !Arc::ptr_eq(epoch, &m.epoch)) {
+            return;
+        }
+        let s = m.entries.entry(key).or_default();
         let (avg, frames) = if gpu { (&mut s.gpu_ms, &mut s.gpu_frames) } else { (&mut s.cpu_ms, &mut s.cpu_frames) };
         *frames = frames.saturating_add(1);
         if gpu {
@@ -139,7 +167,8 @@ impl AutoPick {
     /// The GPU did not handle a frame for `key` (it rendered on the CPU instead).
     pub fn declined(&self, key: AutoKey) {
         if let Ok(mut m) = self.stats.lock() {
-            let s = m.entry(key).or_default();
+            m.epoch = Arc::default();
+            let s = m.entries.entry(key).or_default();
             s.declined = true;
             s.gpu_ms = None;
             s.since_probe = 0;
@@ -148,13 +177,14 @@ impl AutoPick {
 
     /// The history of `key`.
     pub fn stats(&self, key: AutoKey) -> Option<AutoStats> {
-        self.stats.lock().ok()?.get(&key).copied()
+        self.stats.lock().ok()?.entries.get(&key).copied()
     }
 
     /// Forget all history (settings that change both paths' costs).
     pub fn reset(&self) {
         if let Ok(mut m) = self.stats.lock() {
-            m.clear();
+            m.entries.clear();
+            m.epoch = Arc::default();
         }
     }
 }

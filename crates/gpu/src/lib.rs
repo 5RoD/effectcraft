@@ -104,6 +104,9 @@ pub struct Gpu {
     ctx: Arc<GpuContext>,
     /// Backend::Auto's per-comp CPU / GPU timings.
     auto: Arc<effectcraft_render::AutoPick>,
+    /// At most one deferred display timing callback per shared compositor.
+    #[cfg(not(target_arch = "wasm32"))]
+    display_timing_pending: Arc<std::sync::atomic::AtomicBool>,
     /// (comp, reason) pairs already warned about when the GPU declined a frame.
     declined: Arc<std::sync::Mutex<std::collections::HashSet<(u64, String)>>>,
 }
@@ -137,7 +140,13 @@ impl Gpu {
     }
 
     pub fn from_context(ctx: GpuContext) -> Gpu {
-        Gpu { ctx: Arc::new(ctx), auto: Default::default(), declined: Default::default() }
+        Gpu {
+            ctx: Arc::new(ctx),
+            auto: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            display_timing_pending: Default::default(),
+            declined: Default::default(),
+        }
     }
 
     /// A device of its own without blocking, with deferred readbacks (a browser worker, see
@@ -327,6 +336,32 @@ impl Gpu {
                 self.ctx.max_dim
             ),
         }
+    }
+
+    /// Record a viewer sample when already-submitted work completes, without waiting on the
+    /// frame worker. The host's normal submissions/polling deliver this short callback. Only
+    /// one sample may be pending; weak owners avoid retaining a closing device or profiler.
+    /// Elapsed time includes submission/queue and callback delivery, not just GPU kernels.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn record_display_timing(&self, key: effectcraft_render::AutoKey, started: web_time::Instant) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.ctx.check_health().is_err() {
+            return false;
+        }
+        let Some(epoch) = self.auto.timing_epoch() else { return false };
+        if self.display_timing_pending.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        let (context, auto, pending) = (Arc::downgrade(&self.ctx), Arc::downgrade(&self.auto), self.display_timing_pending.clone());
+        self.ctx.queue.on_submitted_work_done(move || {
+            if let (Some(context), Some(auto)) = (context.upgrade(), auto.upgrade())
+                && context.check_health().is_ok()
+            {
+                auto.record_deferred(key, &epoch, started.elapsed().as_secs_f64() * 1000.0);
+            }
+            pending.store(false, Ordering::Release);
+        });
+        true
     }
 
     /// Wait for submitted GPU work with the readback deadline (benchmarks).

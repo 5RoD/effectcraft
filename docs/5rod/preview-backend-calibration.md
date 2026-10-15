@@ -17,7 +17,18 @@ Paused rendering and Cache Before Playback still calibrate both paths. The polic
 only to the active preview's composition, content, scale and render options. Background
 work for another series, readback rendering and export retain normal calibration. It
 uses the existing render pool and timing history; no additional worker threads or caches
-are introduced. GPU timing still waits for completion, as before this change.
+are introduced.
+
+Active preview GPU timing uses a bounded completion callback rather than waiting on the
+frame worker. At most one timing sample is pending per shared compositor. The normal host
+submissions/polling deliver the callback, as described by
+[`Queue::on_submitted_work_done`](https://docs.rs/wgpu/30.0.0/wgpu/struct.Queue.html#method.on_submitted_work_done).
+Its elapsed time includes submission, queue and callback-delivery latency; it is not an
+isolated GPU kernel measurement. Paused and precaching timing still waits as before.
+Weak device/profiler owners avoid retaining a closing compositor. Reset, bounded-history
+replacement and GPU decline invalidate earlier samples, so late completions cannot restore
+old measurements or clear a newer failure. Existing scoped allocation checks and the host's
+GPU retirement handling still govern frame publication.
 
 An uncalibrated preview initially favors an eligible GPU. CPU calibration resumes when
 paused or preparing a cached preview. This trades a comparison during playback for a
@@ -28,3 +39,10 @@ Deterministic regressions cover continuous GPU preview selection, paused calibra
 known CPU winners, GPU decline and recovery, changing costs, unchanged readback decisions,
 and routing for active, paused, precaching and unrelated frame series. Production speed
 acceptance requires paired release-build playback runs with the same settings.
+
+The first production candidate deferred CPU exploration while retaining the per-frame GPU
+wait. Its three alternating 1440p120 comparisons regressed median cadence from 113.32 to
+99.50 frames/s (12.2% slower), despite removing the periodic CPU frames and reducing private
+memory. Its p99 hold improved from 27.23 to 24.86 ms, while p95 worsened. It was not accepted
+for installation. The completion-callback revision requires a new full gate and production
+comparison before any speed claim or adoption.

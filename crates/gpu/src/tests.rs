@@ -760,6 +760,45 @@ fn within_memory_returns_the_work_when_there_is_room() {
     assert_eq!((img.width, img.height), (64, 32));
 }
 
+#[test]
+fn display_timing_is_deferred_and_bounded_until_gpu_poll() {
+    let Some(g) = gpu() else { return };
+    let key = effectcraft_render::AutoKey::new(ItemId(9_100_001), 1.0, true);
+    g.auto.choose_for_preview(key);
+    g.ctx.queue.submit([]);
+    assert!(g.record_display_timing(key, web_time::Instant::now()));
+    assert!(!g.record_display_timing(key, web_time::Instant::now()), "at most one timing callback may be pending");
+    assert_eq!(g.auto.stats(key).unwrap().gpu_frames, 0, "registration itself must not wait for completion");
+    g.wait(); // The test host polls; the production host submits/presents normally.
+    assert_eq!(g.auto.stats(key).unwrap().gpu_frames, 1);
+    g.ctx.queue.submit([]);
+    assert!(g.record_display_timing(key, web_time::Instant::now()), "completion releases the sample slot");
+    g.wait();
+    let stats = g.auto.stats(key).unwrap();
+    assert_eq!(stats.gpu_frames, 2);
+    assert!(stats.gpu_ms.is_some_and(|ms| ms.is_finite() && ms >= 0.0));
+}
+
+#[test]
+fn display_timing_callbacks_do_not_retain_retired_gpu_owners() {
+    hold_gpu_lock();
+    let gpu = Gpu::headless();
+    assert!(std::env::var("EFFECTCRAFT_REQUIRE_GPU").as_deref() != Ok("1") || gpu.is_some());
+    let Some(g) = gpu else { return };
+    let key = effectcraft_render::AutoKey::new(ItemId(9_100_002), 1.0, true);
+    g.auto.choose_for_preview(key);
+    let (context, auto) = (Arc::downgrade(&g.ctx), Arc::downgrade(&g.auto));
+    g.ctx.queue.submit([]);
+    assert!(g.record_display_timing(key, web_time::Instant::now()));
+    g.ctx.device_failure_notifier()("synthetic device retirement with pending timing".into());
+    assert!(!g.record_display_timing(key, web_time::Instant::now()));
+    g.wait();
+    assert_eq!(g.auto.stats(key).unwrap().gpu_frames, 0, "a failed device must not publish a timing sample");
+    drop(g);
+    assert!(context.upgrade().is_none(), "a pending callback must not retain its device");
+    assert!(auto.upgrade().is_none(), "a pending callback must not retain its timing history");
+}
+
 /// A buffer whose allocation fails (here: over the device's buffer size limit; on Adreno an
 /// internal `ERROR_INITIALIZATION_FAILED`) is reported to the caller's error scope instead of
 /// panicking in `create_buffer_init`'s mapped range on a frame thread (#591).

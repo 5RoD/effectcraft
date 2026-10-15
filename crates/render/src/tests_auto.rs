@@ -269,3 +269,44 @@ fn preview_policy_does_not_change_readback_backend_calibration() {
         }
     }
 }
+
+#[test]
+fn deferred_timings_cannot_restore_reset_or_declined_backend_history() {
+    let pick = AutoPick::default();
+    let key = AutoKey::new(ItemId(7), 1.0, true);
+    assert!(pick.choose_for_preview(key));
+    let old = pick.timing_epoch().unwrap();
+    pick.reset();
+    assert!(pick.choose_for_preview(key)); // Reuse the same key in the new project/history.
+    pick.record_deferred(key, &old, 100.0);
+    assert_eq!(pick.stats(key).unwrap().gpu_frames, 0);
+    let current = pick.timing_epoch().unwrap();
+    for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        pick.record_deferred(key, &current, invalid);
+        pick.record(key, false, invalid);
+    }
+    assert_eq!(pick.stats(key).unwrap().gpu_frames, 0);
+    assert_eq!(pick.stats(key).unwrap().cpu_frames, 0);
+    for _ in 0..2 {
+        pick.record_deferred(key, &current, 2.0);
+    }
+    assert_eq!(pick.stats(key).unwrap().gpu_ms, Some(2.0));
+    pick.declined(key);
+    pick.record_deferred(key, &current, 0.1);
+    let stats = pick.stats(key).unwrap();
+    assert!(stats.declined && stats.gpu_ms.is_none(), "an earlier completion must not undo a later GPU decline");
+}
+
+#[test]
+fn deferred_timing_epoch_changes_when_backend_history_is_bounded() {
+    let pick = AutoPick::default();
+    let key = AutoKey::new(ItemId(0), 1.0, true);
+    pick.choose_for_preview(key);
+    let old = pick.timing_epoch().unwrap();
+    for comp in 1..1100 {
+        pick.choose_for_preview(AutoKey::new(ItemId(comp), 1.0, true));
+    }
+    pick.choose_for_preview(key);
+    pick.record_deferred(key, &old, 100.0);
+    assert_eq!(pick.stats(key).unwrap().gpu_frames, 0);
+}
