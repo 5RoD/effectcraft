@@ -493,3 +493,5 @@ mod tests_particles;
 mod tests_checked;
 #[cfg(test)]
 mod tests_video;
+#[cfg(test)]
+mod tests_wgsl_grammar;

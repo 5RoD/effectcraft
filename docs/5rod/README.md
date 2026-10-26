@@ -1,11 +1,20 @@
 # EffectCraft for 5RoD — development status
 
-This is a Windows development fork of EffectCraft 0.12.0. The requested complete After Effects
+This is a Windows development fork with a candidate integration of EffectCraft 0.17.0. The requested complete After Effects
 experience is the target; this build is not an accepted replacement yet. The existing installed
 application and Desktop shortcut have not been removed or replaced.
+Earlier measurements below apply to their named milestones, not automatically to this candidate.
 
 ## Changes in this milestone
 
+- The 26 October upstream candidate is pinned to `0f7dd6f9`, retaining the fork's native tools,
+  saved history and original theme through the egui 0.37 migration. It includes upstream fixes
+  for prefetching past cached frames, eviction after resolution changes, GPU memory use and
+  grouped-command rollback. Full-gate and production acceptance of this candidate remain pending.
+- Held audio now waits for the frame window prefetch can actually populate. A synthetic
+  scheduler/startup regression failed before the fix and passes with usable cache capacities
+  of 1, 2 and 4 frames. Native startup latency and playback cadence remain separate checks.
+  See [audio startup cache boundary](audio-startup-cache.md).
 - Original 3D content handles now support Position, Scale, Rotation and Universal modes,
   Local/World/View axes, parent-space movement and one undo step per drag. Composition-panel
   shortcuts use 4/5/6 and V; narrow windows expose the same choices in a compact 3D menu.

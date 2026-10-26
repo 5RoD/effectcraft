@@ -224,13 +224,19 @@ pub struct FrameSeg {
 
 impl FrameSeg {
     pub fn empty(w: usize, h: usize) -> FrameSeg {
-        FrameSeg { w, h, matte: vec![0; w * h], refine: vec![0; w * h], ..Default::default() }
+        let Some(n) = w.checked_mul(h).filter(|n| *n <= rle::MAX_PLANE_BYTES) else {
+            return FrameSeg::default();
+        };
+        FrameSeg { w, h, matte: vec![0; n], refine: vec![0; n], ..Default::default() }
     }
     pub fn area(&self) -> usize {
         self.matte.iter().filter(|v| **v != 0).count()
     }
     /// Centroid of the matte (pixels), if any.
     pub fn centroid(&self) -> Option<[f64; 2]> {
+        if self.w == 0 || self.w.checked_mul(self.h)? > self.matte.len() {
+            return None;
+        }
         let (mut sx, mut sy, mut n) = (0.0, 0.0, 0.0);
         for (i, v) in self.matte.iter().enumerate() {
             if *v != 0 {
@@ -246,8 +252,18 @@ impl FrameSeg {
     /// Worker to the page): `ECSG`, width, height (u32 LE), the colour models as JSON (length
     /// prefixed), then the matte and the Refine Edge band run-length encoded (u16 LE run, byte).
     pub fn to_bytes(&self) -> Vec<u8> {
+        let Some(pixels) = self.w.checked_mul(self.h).filter(|n| *n <= rle::MAX_PLANE_BYTES) else {
+            return Vec::new();
+        };
+        if self.matte.len() != pixels || self.refine.len() != pixels || self.w > u32::MAX as usize || self.h > u32::MAX as usize {
+            return Vec::new();
+        }
         let models = serde_json::to_vec(&(&self.fg, &self.bg)).unwrap_or_default();
-        let mut out = Vec::with_capacity(16 + models.len() + 64);
+        let Some(header_len) = 16usize.checked_add(models.len()) else { return Vec::new() };
+        let mut out = Vec::new();
+        if out.try_reserve(header_len.saturating_add(64)).is_err() {
+            return Vec::new();
+        }
         out.extend_from_slice(b"ECSG");
         out.extend_from_slice(&(self.w as u32).to_le_bytes());
         out.extend_from_slice(&(self.h as u32).to_le_bytes());
@@ -260,6 +276,9 @@ impl FrameSeg {
                 let mut n = 1;
                 while i + n < plane.len() && plane[i + n] == v && n < u16::MAX as usize {
                     n += 1;
+                }
+                if out.try_reserve(3).is_err() {
+                    return Vec::new();
                 }
                 out.extend_from_slice(&(n as u16).to_le_bytes());
                 out.push(v);
@@ -280,7 +299,7 @@ impl FrameSeg {
         let u = |i: usize| -> Option<usize> { usize::try_from(u32::from_le_bytes(b.get(i..i.checked_add(4)?)?.try_into().ok()?)).ok() };
         let (w, h, ml) = (u(4)?, u(8)?, u(12)?);
         let n = w.checked_mul(h)?;
-        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION || n > MAX_PIXELS || ml > MAX_MODELS_BYTES {
+        if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION || n > MAX_PIXELS || n > rle::MAX_PLANE_BYTES || ml > MAX_MODELS_BYTES {
             return None;
         }
         let end = 16usize.checked_add(ml)?;
@@ -298,6 +317,10 @@ impl FrameSeg {
             return None;
         }
         let mut rest = b.get(end..)?;
+        // Refuse a truncated two-plane input before reserving either plane.
+        if rest.len() < n.div_ceil(usize::from(u16::MAX)).saturating_mul(6) {
+            return None;
+        }
         let mut plane = || -> Option<Vec<u8>> {
             let mut v = Vec::new();
             v.try_reserve_exact(n).ok()?;
@@ -315,7 +338,10 @@ impl FrameSeg {
         };
         let matte = plane()?;
         let refine = plane()?;
-        rest.is_empty().then_some(FrameSeg { w, h, matte, refine, fg, bg })
+        if !rest.is_empty() {
+            return None;
+        }
+        Some(FrameSeg { w, h, matte, refine, fg, bg })
     }
 }
 

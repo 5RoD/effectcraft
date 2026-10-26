@@ -184,7 +184,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let content_height = if side { (16.0 + graph_height + CONTROLS).max(34.0 + list_height) } else { 16.0 + graph_height + CONTROLS + list_height };
     // The graph, controls and full preset grid share one scroll owner, so short docks keep
     // library controls reachable and a wheel over the grid does not scroll two regions.
-    let scroll = widgets::PanelScroll::begin(ui, egui::Id::new("ease-presets-scroll"), rect);
+    let scroll = widgets::PanelScroll::begin(ui, egui::Id::unique("ease-presets-scroll"), rect);
     let content = Rect::from_min_size(rect.min - vec2(0.0, scroll.offset), vec2(rect.width(), rect.height().max(content_height)));
     let g = Rect::from_min_size(pos2(x0, content.min.y + 10.0), vec2(w, graph_height));
     let before = st.curve;
@@ -356,7 +356,7 @@ fn graph(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: Rect, curve: &mut EaseC
     p.rect_stroke(g, 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
     app.auto.add("easePresets.graph", g, "Ease curve");
     let plot = g.shrink2(vec2(16.0, 6.0));
-    let drag_id = egui::Id::new("easePresets.graph.drag");
+    let drag_id = egui::Id::unique("easePresets.graph.drag");
     if !ui.input(|input| input.pointer.primary_down()) {
         ui.data_mut(|data| data.remove::<GraphDrag>(drag_id));
     }
@@ -374,7 +374,7 @@ fn graph(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: Rect, curve: &mut EaseC
         p.line_segment([key, h], Stroke::new(1.0, t.text_dim));
         p.rect_filled(Rect::from_center_size(key, vec2(7.0, 7.0)), 1.0, t.keyframe);
         let r = Rect::from_center_size(h, vec2(14.0, 14.0));
-        let resp = ui.interact(r, egui::Id::new(("easePresets.handle", out)), Sense::drag());
+        let resp = ui.interact(r, egui::Id::unique(("easePresets.handle", out)), Sense::drag());
         app.auto.add(if out { "easePresets.handle.out" } else { "easePresets.handle.in" }, r, if out { "Out handle" } else { "In handle" });
         let hot = resp.hovered() || resp.dragged();
         if hot {
@@ -425,7 +425,7 @@ fn grid(app: &mut EffectcraftApp, ui: &mut egui::Ui, list: Rect, selected: Optio
         if !r.intersects(visible) {
             continue;
         }
-        let resp = ui.interact(r.intersect(visible), egui::Id::new(("easePresets.preset", n)), Sense::click());
+        let resp = ui.interact(r.intersect(visible), egui::Id::unique(("easePresets.preset", n)), Sense::click());
         app.auto.add(&format!("easePresets.preset.{}", n + 1), r, name);
         let on = selected == Some(name);
         p.rect_filled(

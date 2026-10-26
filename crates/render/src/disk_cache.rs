@@ -337,7 +337,7 @@ impl DiskCache {
                 let Ok(files) = std::fs::read_dir(shard.path()) else { continue };
                 for f in files.flatten() {
                     let p = f.path();
-                    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let name = p.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
                     if name.contains(".tmp") {
                         // A writer that died mid-write; old temporaries are removed.
                         if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 600)) {
@@ -835,15 +835,19 @@ fn decode_layer(p: &[u8]) -> Option<Buf> {
 /// Bump when rendering changes in a way that makes old disk entries wrong.
 // Fork evaluation includes Native Text Counter, checked media, native decoding and Timewarp. Keep the
 // disk container format at v1; existing upstream pixels are misses under this renderer salt.
-const RENDER_VERSION: &str = "effectcraft-5rod-render-12";
+const RENDER_VERSION: &str = "effectcraft-5rod-render-14";
 
 fn hash_debug(h: &mut Hash128, v: &impl std::fmt::Debug) {
     h.write(format!("{v:?}").as_bytes());
     h.write(&[0xff]);
 }
 
-/// A file's size and modification time (so edited footage gets new keys).
-fn file_stamp(h: &mut Hash128, path: &str) {
+/// Size and content hash of a path that has no native metadata (the browser file table).
+pub type VirtualFileId<'a> = &'a (dyn Fn(&str) -> Option<(u64, u64)> + Send + Sync);
+
+/// A file's size and modification time (so edited footage gets new keys). When the path has no
+/// native metadata, `virtual_id` supplies a durable size and content hash instead.
+fn file_stamp(h: &mut Hash128, path: &str, virtual_id: Option<VirtualFileId<'_>>) {
     if path.is_empty() {
         return;
     }
@@ -854,30 +858,40 @@ fn file_stamp(h: &mut Hash128, path: &str) {
         {
             h.write_u64(d.as_nanos() as u64);
         }
+        return;
+    }
+    if let Some((len, hash)) = virtual_id.and_then(|id| id(path)) {
+        h.write_u64(len);
+        h.write_u64(hash);
     }
 }
 
-fn footage_stamp(h: &mut Hash128, f: &effectcraft_project::Footage) {
-    file_stamp(h, &f.path);
+fn footage_stamp(h: &mut Hash128, f: &effectcraft_project::Footage, virtual_id: Option<VirtualFileId<'_>>) {
+    file_stamp(h, &f.path, virtual_id);
     for p in &f.sequence {
-        file_stamp(h, p);
+        file_stamp(h, p, virtual_id);
     }
 }
 
 /// Salt for layer cache keys on disk: the renderer version and every footage file's identity
 /// (layer keys name footage items, not file contents).
 pub fn footage_salt(project: &effectcraft_project::Project) -> u64 {
-    footage_salt_with_version(project, RENDER_VERSION)
+    footage_salt_with(project, None)
 }
 
-fn footage_salt_with_version(project: &effectcraft_project::Project, version: &str) -> u64 {
+/// [`footage_salt`] with [`VirtualFileId`] for paths `std::fs::metadata` cannot describe.
+pub fn footage_salt_with(project: &effectcraft_project::Project, virtual_id: Option<VirtualFileId<'_>>) -> u64 {
+    footage_salt_with_version(project, RENDER_VERSION, virtual_id)
+}
+
+fn footage_salt_with_version(project: &effectcraft_project::Project, version: &str, virtual_id: Option<VirtualFileId<'_>>) -> u64 {
     let mut h = Hash128::default();
     h.write(version.as_bytes());
     for (id, it) in &project.items {
         if let effectcraft_project::ItemKind::Footage(f) = &it.kind {
             h.write_u64(id.0);
             hash_debug(&mut h, f);
-            footage_stamp(&mut h, f);
+            footage_stamp(&mut h, f, virtual_id);
         }
     }
     let v = h.finish();
@@ -889,10 +903,20 @@ fn footage_salt_with_version(project: &effectcraft_project::Project, version: &s
 /// files' size and time). With expressions in play (which can read any comp) the whole project
 /// counts. Switches that don't change pixels (Audio, Lock, Shy, Hide Shy Layers) don't count.
 pub fn comp_content_key(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId) -> u128 {
-    comp_content_key_with_version(project, comp, RENDER_VERSION)
+    comp_content_key_with(project, comp, None)
 }
 
-fn comp_content_key_with_version(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId, version: &str) -> u128 {
+/// [`comp_content_key`] with [`VirtualFileId`] for paths `std::fs::metadata` cannot describe.
+pub fn comp_content_key_with(project: &effectcraft_project::Project, comp: effectcraft_project::ItemId, virtual_id: Option<VirtualFileId<'_>>) -> u128 {
+    comp_content_key_with_version(project, comp, RENDER_VERSION, virtual_id)
+}
+
+fn comp_content_key_with_version(
+    project: &effectcraft_project::Project,
+    comp: effectcraft_project::ItemId,
+    version: &str,
+    virtual_id: Option<VirtualFileId<'_>>,
+) -> u128 {
     use effectcraft_project::{ItemKind, LayerSource};
     let mut h = Hash128::default();
     h.write(version.as_bytes());
@@ -926,11 +950,11 @@ fn comp_content_key_with_version(project: &effectcraft_project::Project, comp: e
             k => hash_debug(&mut h, k),
         }
         if let ItemKind::Footage(f) = &it.kind {
-            footage_stamp(&mut h, f);
+            footage_stamp(&mut h, f, virtual_id);
         }
         hash_debug(&mut h, &it.proxy);
         if let Some(px) = &it.proxy {
-            footage_stamp(&mut h, &px.footage);
+            footage_stamp(&mut h, &px.footage, virtual_id);
         }
     }
     h.write_u64(comp.0);
@@ -1303,6 +1327,31 @@ mod tests {
             assert_eq!(b.get_layer(k).unwrap().img, buf(k as u32, 16, 16).img);
         }
     }
+
+    /// A path with no native metadata takes its key from the caller's size and content hash (#1253).
+    #[test]
+    fn virtual_file_bytes_change_content_keys() {
+        use effectcraft_project::build;
+        use effectcraft_project::{Comp, Footage, ItemKind, LayerSource, Project};
+        use effectcraft_time::{FrameRate, Tick};
+
+        let mut p = Project::default();
+        let f = Footage { path: "/virtual.mov".into(), width: 16, height: 9, duration: Tick::from_seconds_f64(1.0), has_video: true, ..Default::default() };
+        let fid = p.add_item("virtual.mov", effectcraft_color::Label::None, None, ItemKind::Footage(f));
+        let mut comp = Comp::new(16, 9, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        comp.layers = vec![build::layer(&mut p, &comp, "clip", LayerSource::Footage { item: fid }, (16, 9), None)];
+        let cid = p.add_item("C", effectcraft_color::Label::None, None, ItemKind::Comp(comp.into()));
+
+        let id = |mark: u64| move |path: &str| (path == "/virtual.mov").then_some((8, mark));
+        let (one, two) = (id(1), id(2));
+        let a = footage_salt_with(&p, Some(&one));
+        let b = footage_salt_with(&p, Some(&two));
+        let ka = comp_content_key_with(&p, cid, Some(&one));
+        let kb = comp_content_key_with(&p, cid, Some(&two));
+        assert_ne!(a, b, "replaced virtual media must not reuse the salt");
+        assert_ne!(ka, kb, "replaced virtual media must not reuse the frame key");
+        assert_eq!(comp_content_key(&p, cid), comp_content_key_with(&p, cid, None));
+    }
 }
 
 #[cfg(test)]
@@ -1324,11 +1373,18 @@ mod render_version_tests {
             "effectcraft-5rod-render-4",
             "effectcraft-5rod-render-5",
             "effectcraft-5rod-render-6",
+            "effectcraft-render-2",
+            "effectcraft-5rod-render-7",
+            "effectcraft-5rod-render-8",
+            "effectcraft-5rod-render-9",
+            "effectcraft-5rod-render-10",
+            "effectcraft-5rod-render-11",
+            "effectcraft-5rod-render-12",
         ] {
-            let old_content = comp_content_key_with_version(&project, comp, previous);
+            let old_content = comp_content_key_with_version(&project, comp, previous, None);
             assert_ne!(old_content, current);
             assert_ne!(frame_key(old_content, 0, 1000, 0), frame_key(current, 0, 1000, 0));
-            assert_ne!(footage_salt_with_version(&project, previous), footage_salt(&project));
+            assert_ne!(footage_salt_with_version(&project, previous, None), footage_salt(&project));
         }
         assert_eq!(VERSION, "v1", "only renderer semantics change, not the cache file format");
     }

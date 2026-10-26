@@ -77,3 +77,25 @@ This does not make history disk-backed or lazy. Unlimited history still consumes
 memory, changed animation still needs its own storage, and reopening must decode the
 archive. The G59 measurements above do not measure this subsequent restoration change.
 Native viewer/audio-device acceptance and sustained 120 fps playback remain separate.
+
+The restoration change, G60 (`225e8ade`), passed the full repository gate with 4,043
+tests and no failures (34 existing ignored tests). Five alternating pairs of a separate
+generated workload reopened 65 retained states with one untouched 4,096-key property:
+
+| Metric, median | G59 | G60 |
+|---|---:|---:|
+| Observed process private memory | 75.8 MiB | 52.2 MiB |
+| Distinct untouched key buffers | 65 | 1 |
+| Project and history decoding | 1.878 s | 1.787 s |
+
+The 31.2% private-memory reduction passed the predeclared requirement, as did the
+loading-time limit of at most 10% regression. Background activity was uncontrolled
+and individual timings varied; these numbers do not establish a general loading
+speedup. This probe also uses full-workspace off-LTO libraries, not the production
+application. Exact branch content, signed zero and later key edits were verified.
+
+Short native checks of the preceding G59 production build exposed remaining playback
+work. One 20-second cached one-second loop produced about 97 viewer texture changes
+per second, with audio active throughout the warm samples. Separate uncached Auto
+and Full checks stuttered and held audio while caching. These are individual diagnostics,
+not paired comparisons, monitor scanout measurements or sustained 120 fps acceptance.

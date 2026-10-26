@@ -56,7 +56,7 @@ impl Hold {
 struct Holds(Vec<Hold>);
 
 fn id() -> egui::Id {
-    egui::Id::new("held-tool-shortcuts")
+    egui::Id::unique("held-tool-shortcuts")
 }
 
 pub(super) fn eligible(key: Key, modifiers: Modifiers, command: &str) -> bool {
@@ -117,7 +117,7 @@ pub(super) fn release(app: &mut EffectcraftApp, ctx: &Context, key: Key) {
 }
 
 fn dispatch_id() -> egui::Id {
-    egui::Id::new("held-tool-key-dispatch")
+    egui::Id::unique("held-tool-key-dispatch")
 }
 
 /// The marker is removed during unwinding too; a failed command cannot claim later inputs.

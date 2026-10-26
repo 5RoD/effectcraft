@@ -26,11 +26,11 @@ fn gpu_renderer_keeps_timewarp_processed_prefix_and_later_effect_order() {
                 "ec.time.timewarp",
                 &[("method", Value::Enum(method)), ("speed", n(100.0)), ("processPreviousEffects", Value::Bool(processed))],
             );
-            scene.effect(&mut layer, "ec.generate.fill", &[("color", Value::Color([0.0, 1.0, 0.0, 1.0])), ("opacity", n(50.0))]);
+            scene.effect(&mut layer, "ec.color.exposure", &[("master/exposure", n(-1.0)), ("bypassLinearLight", Value::Bool(true))]);
             scene.push(layer);
             let time = Tick::from_seconds_f64(0.51);
             let cpu = effectcraft_render::Renderer::new(&scene.p, &effectcraft_render::NoFootage, RenderOpts::default()).comp_frame_cpu(scene.cid, time);
-            let expected = if processed { [0.0, 0.5, 0.5, 1.0] } else { [0.5, 0.5, 0.0, 1.0] };
+            let expected = if processed { [0.0, 0.0, 0.5, 1.0] } else { [0.5, 0.0, 0.0, 1.0] };
             assert!(cpu.data.iter().all(|pixel| pixel.iter().zip(expected).all(|(actual, expected)| (actual - expected).abs() < 1e-6)));
             check(&format!("Timewarp prefix method={method}, processed={processed}"), compare_at(&scene, RenderOpts::default(), time), 0.0);
         }
