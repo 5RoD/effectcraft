@@ -46,6 +46,35 @@ const POOL_BUDGET: usize = 768 << 20;
 /// Readback staging buffers kept for reuse across sizes (bytes).
 const STAGING_BUDGET: u64 = 256 << 20;
 
+/// Optional final-byte export kernel; working image precision is unchanged.
+const EXPORT_RGB8_SHADER: &str = r#"// Final native RGB8 export only; float working textures are never altered.
+@group(0) @binding(0) var<uniform> background: vec4<f32>;
+@group(0) @binding(1) var source: texture_2d<f32>;
+@group(0) @binding(3) var output: texture_storage_2d<rgba8unorm, write>;
+
+fn byte_value(v: f32) -> f32 {
+    // Rust's float-to-u8 conversion maps NaN/negative values to zero and saturates high values.
+    if (!(v >= 0.0)) { return 0.0; }
+    if (v >= 1.0) { return 1.0; }
+    return floor(v * 255.0 + 0.5) / 255.0;
+}
+
+@compute @workgroup_size(16, 16)
+fn export_rgb8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(output);
+    if (gid.x >= size.x || gid.y >= size.y) { return; }
+    let p = vec2<i32>(gid.xy);
+    let s = textureLoad(source, p, 0);
+    // A NaN alpha makes every CPU composite channel NaN, then byte zero.
+    if (!(s.a >= 0.0 || s.a < 0.0)) {
+        textureStore(output, p, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+    let c = s.rgb + background.rgb * (1.0 - clamp(s.a, 0.0, 1.0));
+    textureStore(output, p, vec4<f32>(byte_value(c.r), byte_value(c.g), byte_value(c.b), 1.0));
+}
+"#;
+
 /// A GPU image: premultiplied RGBA f32 in a texture (cheap to clone; immutable once written).
 /// Working images come from the context's texture pool and go back to it when the last clone
 /// is dropped.
@@ -364,6 +393,8 @@ pub struct GpuContext {
     display: wgpu::ComputePipeline,
     /// The display texture's next mip level from the one above (`display.wgsl` `mip`).
     display_mip: wgpu::ComputePipeline,
+    /// Optional native packed export kernel; unsupported drivers keep the float path.
+    rgb8: std::sync::OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     dummy: wgpu::Texture,
     dummy_tex: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
@@ -749,6 +780,7 @@ impl GpuContext {
             display_bgl,
             display,
             display_mip,
+            rgb8: Default::default(),
             dummy_tex,
             dummy,
             dummy_buf,
@@ -1385,6 +1417,112 @@ impl<'g> Enc<'g> {
         let dst: &mut [u8] = bytemuck::cast_slice_mut(&mut out.data);
         self.read_texture_into(&img.texture, img.width, img.height, 16, dst)?;
         Some(out)
+    }
+
+    /// Final opaque RGB8 output over `background`, without downloading float working pixels.
+    /// Native only; callers retain the existing float path when the kernel is unsupported.
+    pub fn download_rgb8_over(&mut self, img: &GpuImage, background: [f32; 3]) -> Option<Vec<u8>> {
+        let g = self.g;
+        if !g.can_wait() {
+            return None;
+        }
+        g.check_health().map_err(|e| log::error!("gpu RGB8 readback: {e}")).ok()?;
+        // Validate the public GpuImage descriptor before recording GPU commands.
+        if img.width != img.texture.width()
+            || img.height != img.texture.height()
+            || img.texture.dimension() != wgpu::TextureDimension::D2
+            || img.texture.depth_or_array_layers() != 1
+            || img.texture.sample_count() != 1
+            || img.texture.format() != FORMAT
+            || !img.texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+        {
+            log::error!("gpu RGB8 readback: inconsistent source texture");
+            return None;
+        }
+        crate::readback::Layout::new(img.width, img.height, 4, g.device.limits().max_buffer_size).map_err(|e| log::error!("gpu RGB8 readback: {e}")).ok()?;
+        let (layout, pipeline) = g
+            .rgb8
+            .get_or_init(|| {
+                let create = || -> Result<_, String> {
+                    let module = init_resource(&g.device, "RGB8 export shader", || {
+                        g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("RGB8 export"),
+                            source: wgpu::ShaderSource::Wgsl(EXPORT_RGB8_SHADER.into()),
+                        })
+                    })?;
+                    let bgl = init_resource(&g.device, "RGB8 export bindings", || {
+                        g.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("RGB8 export"),
+                            entries: &[
+                                wgpu::BindGroupLayoutEntry {
+                                    binding: 0,
+                                    visibility: wgpu::ShaderStages::COMPUTE,
+                                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                                    count: None,
+                                },
+                                tex_entry(1),
+                                storage_tex_entry(3, wgpu::TextureFormat::Rgba8Unorm),
+                            ],
+                        })
+                    })?;
+                    let layout = init_resource(&g.device, "RGB8 export pipeline layout", || {
+                        g.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("RGB8 export"),
+                            bind_group_layouts: &[Some(&bgl)],
+                            immediate_size: 0,
+                        })
+                    })?;
+                    let pipeline = init_resource(&g.device, "RGB8 export pipeline", || {
+                        g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some("RGB8 export"),
+                            layout: Some(&layout),
+                            module: &module,
+                            entry_point: Some("export_rgb8"),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        })
+                    })?;
+                    Ok((bgl, pipeline))
+                };
+                create().map_err(|e| log::warn!("packed RGB8 export unavailable; retaining float readback: {e}")).ok()
+            })
+            .as_ref()?;
+        let (texture, bindings) = init_resource(&g.device, "RGB8 export frame", || {
+            let texture = g.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("RGB8 export frame"),
+                size: wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let values = [background[0], background[1], background[2], 0.0];
+            let uniform = g.buffer_init(Some("RGB8 background"), bytemuck::cast_slice(&values), wgpu::BufferUsages::UNIFORM);
+            let src = img.texture.create_view(&Default::default());
+            let dst = texture.create_view(&Default::default());
+            let bindings = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("RGB8 export"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&src) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&dst) },
+                ],
+            });
+            (texture, bindings)
+        })
+        .map_err(|e| log::error!("gpu RGB8 readback: {e}"))
+        .ok()?;
+        {
+            let mut pass = self.encoder().begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("RGB8 export"), timestamp_writes: None });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(img.width.div_ceil(16), img.height.div_ceil(16), 1);
+        }
+        // The existing bounded registry, staging pool, deadlines and device-loss path own this copy.
+        self.read_texture(&texture, img.width, img.height, 4)
     }
 
     /// Tightly packed texel bytes of a texture (`bpp` bytes per pixel).

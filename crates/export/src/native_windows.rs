@@ -405,7 +405,7 @@ async fn deliver(
                     pending.request.ReportSampleProgress(0)?;
                     let end = next_video.saturating_add(batch).min(st.total);
                     let channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-                    frames = job.frames(comp, (next_video..end).collect(), |_, img| job.pixels(&img, comp, channels, w, h)).await?.into();
+                    frames = job.video_frames(comp, (next_video..end).collect(), channels, w, h).await?.into();
                 }
                 let mut bytes = frames.pop_front().ok_or_else(|| invalid("renderer did not return the requested frame"))?;
                 if bytes.len() != expected_pixels {

@@ -362,6 +362,29 @@ impl Accelerator for Gpu {
         img
     }
 
+    fn comp_frame_rgb8(&self, r: &Renderer, comp: ItemId, t: Tick, background: [f32; 3]) -> Result<Option<effectcraft_render::OpaqueRgba8Frame>, String> {
+        self.ctx.check_health()?;
+        // Browser/deferred workers keep the established checked multi-pass path.
+        if !self.ctx.can_wait() {
+            return Ok(None);
+        }
+        let diagnostics = effectcraft_render::FrameDiagnostics::default();
+        let renderer = r.with_diagnostics(&diagnostics);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.within_memory(|| {
+                let mut e = Enc::new(&self.ctx);
+                let img = walk::render(&mut e, &renderer, comp, t)?;
+                if !renderer.cache_allowed() {
+                    return None;
+                }
+                let rgba = e.download_rgb8_over(&img, background)?;
+                Some(effectcraft_render::OpaqueRgba8Frame { width: img.width, height: img.height, rgba })
+            })
+        }))
+        .map_err(|_| "packed GPU frame was rejected by the driver".to_owned())?;
+        diagnostics.result(result).map_err(|error| error.to_string())?
+    }
+
     fn supports_effect(&self, id: &str) -> bool {
         self.ctx.check_health().is_ok() && self.ctx.can_readback() && effects::supports(id)
     }

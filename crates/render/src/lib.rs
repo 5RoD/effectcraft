@@ -574,6 +574,15 @@ pub struct FxStep<'x> {
     pub ctx: EffectCtx<'x>,
 }
 
+/// Final opaque RGBA8 pixels, composited over the requested background. Working
+/// textures and intermediate render precision are unchanged by this delivery format.
+#[derive(Debug)]
+pub struct OpaqueRgba8Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// A GPU (or other hardware) backend for the compositor. The CPU [`Renderer`] stays the
 /// reference: an accelerator renders what it supports and returns `None` for the rest, which
 /// then runs on the CPU. Implemented by `effectcraft-gpu`.
@@ -583,6 +592,12 @@ pub trait Accelerator: Send + Sync {
     /// Render a top-level comp frame (what [`Renderer::comp_frame`] returns). `None` = not
     /// handled (the CPU renders it).
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image>;
+    /// Optional final opaque byte delivery without a full float-image readback.
+    /// `Ok(None)` means unsupported; actual failures remain explicit. Deferred
+    /// accelerators may decline and retain the existing checked frame-pass path.
+    fn comp_frame_rgb8(&self, _r: &Renderer, _comp: ItemId, _t: Tick, _background: [f32; 3]) -> Result<Option<OpaqueRgba8Frame>, String> {
+        Ok(None)
+    }
     /// The accelerator implements effect `id` with the CPU effect's semantics.
     fn supports_effect(&self, id: &str) -> bool;
     /// Run a chain of supported legacy effects on `buf`, clamping and quantising to `levels`

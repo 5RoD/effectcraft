@@ -1214,3 +1214,135 @@ fn owned_devices_favour_memory_usage() {
     assert_eq!(d.label, Some("effectcraft gpu"));
     assert_eq!(d.required_limits.max_texture_dimension_2d, wgpu::Limits::default().max_texture_dimension_2d);
 }
+
+/// Export's final bytes must not require a four-channel f32 host readback first.
+#[test]
+fn rgb8_export_readback_preserves_pixels_and_uses_four_bytes_per_pixel() {
+    let Some(g) = gpu() else { return };
+    for (w, h) in [(17, 5), (1, 3), (65, 7)] {
+        let mut image = Image::new(w, h);
+        let pixels =
+            [[0.0, 0.0, 0.0, 0.0], [0.5 / 255.0, 1.5 / 255.0, 254.5 / 255.0, 1.0], [0.1, 0.2, 0.05, 0.25], [1.5, -0.2, 4.0, 0.5], [0.75, 0.125, 0.5, 1.0]];
+        for (i, p) in image.data.iter_mut().enumerate() {
+            *p = pixels[i % pixels.len()];
+        }
+        let uploaded = g.ctx.upload_image(&image).unwrap();
+        for bg in [[0.0; 3], [0.08, 0.4, 0.9], [1.0; 3]] {
+            let before = g.ctx.transfer_stats();
+            let mut encoder = crate::context::Enc::new(&g.ctx);
+            // Packed output must match the original float-download/CPU-conversion bytes.
+            let actual = encoder.download_rgb8_over(&uploaded, bg).unwrap();
+            assert_eq!(actual, image.to_rgba8_over(bg), "RGB background, HDR clamp, alpha and half-byte rounding must be preserved");
+            let after = g.ctx.transfer_stats();
+            let transferred = after.readback_bytes - before.readback_bytes;
+            let required = u64::from(w) * u64::from(h) * 4;
+            eprintln!("RGB8 export {w}x{h}: readback bytes={transferred}, required={required}");
+            assert_eq!(transferred, required, "final byte output must read back four bytes per pixel, not sixteen");
+        }
+    }
+}
+
+#[test]
+fn packed_rgb8_readback_rejects_inconsistent_source_without_retiring_gpu() {
+    let Some(g) = gpu() else { return };
+    let image = Image::new(3, 2);
+    let uploaded = g.ctx.upload_image(&image).unwrap();
+    let malformed = crate::context::GpuImage::new(uploaded.texture.clone(), 4, 2);
+    let before = g.ctx.transfer_stats();
+    assert!(crate::context::Enc::new(&g.ctx).download_rgb8_over(&malformed, [0.0; 3]).is_none());
+    assert_eq!(g.ctx.transfer_stats().readback_bytes, before.readback_bytes);
+    assert!(g.ctx.check_health().is_ok());
+    assert_eq!(crate::context::Enc::new(&g.ctx).download_rgb8_over(&uploaded, [0.0; 3]).unwrap(), image.to_rgba8_over([0.0; 3]));
+}
+
+#[test]
+fn packed_rgb8_readback_matches_nonfinite_cpu_byte_conversion() {
+    let Some(g) = gpu() else { return };
+    let mut image = Image::new(5, 1);
+    image.data = vec![
+        [f32::NAN, 0.2, 0.5, 1.0],
+        [f32::INFINITY, f32::NEG_INFINITY, 0.5, 0.5],
+        [0.1, 0.2, 0.3, f32::NAN],
+        [0.1, 0.2, 0.3, f32::INFINITY],
+        [0.1, 0.2, 0.3, f32::NEG_INFINITY],
+    ];
+    let uploaded = g.ctx.upload_image(&image).unwrap();
+    for bg in [[0.0; 3], [0.1, 0.3, 0.8]] {
+        let bytes = crate::context::Enc::new(&g.ctx).download_rgb8_over(&uploaded, bg).unwrap();
+        assert_eq!(bytes, image.to_rgba8_over(bg));
+    }
+}
+
+#[test]
+#[ignore = "manual paired final-byte GPU readback latency comparison"]
+fn packed_rgb8_readback_latency_probe() {
+    let Some(g) = gpu() else { return };
+    let mut image = Image::new(2560, 1440);
+    for (i, p) in image.data.iter_mut().enumerate() {
+        let a = (i % 251) as f32 / 250.0;
+        *p = [a * 0.2, a * 0.7, a * 0.1, a];
+    }
+    let uploaded = g.ctx.upload_image(&image).unwrap();
+    let bg = [0.1, 0.2, 0.3];
+    let legacy = || crate::context::Enc::new(&g.ctx).download(&uploaded).unwrap().to_rgba8_over(bg);
+    let packed = || crate::context::Enc::new(&g.ctx).download_rgb8_over(&uploaded, bg).unwrap();
+    assert_eq!(legacy(), packed());
+    let mut samples = Vec::new();
+    for pair in 0..6 {
+        for packed_first in [pair % 2 == 0, pair % 2 != 0] {
+            let before = g.ctx.transfer_stats();
+            let start = std::time::Instant::now();
+            let result = if packed_first { packed() } else { legacy() };
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(result);
+            let bytes = g.ctx.transfer_stats().readback_bytes - before.readback_bytes;
+            samples.push(serde_json::json!({"pair":pair,"packed":packed_first,"milliseconds":ms,"readbackBytes":bytes}));
+        }
+    }
+    eprintln!(
+        "RGB8_READBACK_PERF {}",
+        serde_json::json!({"width":2560,"height":1440,"samples":samples,"scope":"same-device paired fixed-frame readback and final RGB8 conversion,2 Rayon workers; not end-to-end export or preview throughput"})
+    );
+}
+
+#[test]
+fn packed_rgb8_frame_interface_preserves_pixels_and_byte_transport() {
+    let Some(g) = gpu() else { return };
+    let mut scene = Scene::new(BitDepth::Bpc32);
+    let layer = scene.solid([0.4, 0.2, 0.7], 32, 24);
+    scene.push(layer);
+    let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let bg = [0.11, 0.13, 0.17];
+    let expected = g.render(&r, scene.cid, Tick::ZERO).unwrap();
+    let before = g.context().transfer_stats();
+    let actual = effectcraft_render::Accelerator::comp_frame_rgb8(g, &r, scene.cid, Tick::ZERO, bg)
+        .unwrap()
+        .expect("native GPU must provide the packed frame interface");
+    let after = g.context().transfer_stats();
+    assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+    assert_eq!(actual.rgba, expected.to_rgba8_over(bg));
+    assert_eq!(after.readback_bytes - before.readback_bytes, u64::from(actual.width) * u64::from(actual.height) * 4);
+}
+
+#[test]
+fn packed_rgb8_frame_interface_preserves_working_depths_and_reports_invalid_geometry() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        let mut scene = Scene::new(depth);
+        let mut layer = scene.solid([0.4, 0.2, 0.7], 32, 24);
+        layer.props.prop_mut("transform/opacity").unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(37.5))];
+        scene.push(layer);
+        let mut r = Renderer::new(&scene.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let expected = g.render(&r, scene.cid, Tick::ZERO).unwrap();
+        for bg in [[0.0; 3], [0.11, 0.13, 0.17], [1.0; 3]] {
+            let actual = effectcraft_render::Accelerator::comp_frame_rgb8(g, &r, scene.cid, Tick::ZERO, bg).unwrap().unwrap();
+            assert_eq!(actual.rgba, expected.to_rgba8_over(bg), "depth {depth:?}, bg {bg:?}");
+        }
+        scene.p.comp_mut(scene.cid).unwrap().width = 0;
+        let r = Renderer::new(&scene.p, &Pattern, opts());
+        assert!(effectcraft_render::Accelerator::comp_frame_rgb8(g, &r, scene.cid, Tick::ZERO, [0.0; 3]).is_err());
+        assert!(g.context().check_health().is_ok(), "bad document geometry retired the GPU");
+    }
+}

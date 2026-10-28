@@ -108,6 +108,12 @@ pub(crate) fn map_frames_while<I: Send, T: Send>(
 
 /// A job being exported: the job, the project with the Render Settings overrides applied, the
 /// job's layer cache and per-frame timing for the render log.
+#[cfg(any(windows, test))]
+enum VideoFrame {
+    Packed(Vec<u8>),
+    Float(Image),
+}
+
 pub(crate) struct Cx<'a> {
     pub job: &'a Job<'a>,
     pub project: Project,
@@ -228,6 +234,75 @@ impl<'a> Cx<'a> {
         map_frames_while(ks, self.gpu_cap(), gpu_live, |k| self.frame(comp, k), |k, image| image.map(|image| f(k, image))).into_iter().collect()
     }
 
+    /// Opaque native-video delivery: retain the bounded GPU render stage and parallel
+    /// CPU conversion stage, but skip float readback when final byte delivery is exact.
+    #[cfg(any(windows, test))]
+    pub async fn video_frames(&self, comp: &Comp, ks: Vec<u64>, channels: Channels, w: u32, h: u32) -> Result<Vec<Vec<u8>>> {
+        if self.deferred() {
+            return self.frames(comp, ks, |_, img| self.pixels(&img, comp, channels, w, h)).await;
+        }
+        let gpu_live = || self.job.accel.is_none_or(|a| a.available());
+        map_frames_while(
+            ks,
+            self.gpu_cap(),
+            gpu_live,
+            |k| self.video_frame(comp, k, channels, w, h),
+            |_, frame| {
+                frame.map(|frame| match frame {
+                    VideoFrame::Packed(bytes) => bytes,
+                    VideoFrame::Float(image) => self.pixels(&image, comp, channels, w, h),
+                })
+            },
+        )
+        .into_iter()
+        .collect()
+    }
+
+    #[cfg(any(windows, test))]
+    fn video_frame(&self, comp: &Comp, i: u64, channels: Channels, w: u32, h: u32) -> Result<VideoFrame> {
+        let r = self.renderer();
+        let accel = r.active_accel().filter(|a| a.available());
+        let sample = self.job.settings.sample(comp, i);
+        // Fields, depth overrides, alpha mattes and geometric transforms retain the
+        // original float pipeline. Never quantize before an operation that needs float.
+        if channels != Channels::Rgb || self.job.settings.color_depth != ColorDepth::Current || self.deferred() || accel.is_none() {
+            return self.frame(comp, i).map(VideoFrame::Float);
+        }
+        let FrameSample::Progressive(t) = sample else { return self.frame(comp, i).map(VideoFrame::Float) };
+        let raster = effectcraft_render::raster_bounds::frame(comp.width, comp.height, r.opts.scale, None).map_err(ExportError::Render)?;
+        let plan = crate::geometry::Geometry::new(raster.size[0], raster.size[1], r.opts.scale, self.job.output)?;
+        if plan.edges != (0, 0, 0, 0) || plan.resized != raster.size || [w, h] != raster.size {
+            return self.frame(comp, i).map(VideoFrame::Float);
+        }
+        let Some(accel) = accel else { return self.frame(comp, i).map(VideoFrame::Float) };
+        let t0 = Instant::now();
+        let diagnostics = effectcraft_render::FrameDiagnostics::default();
+        let checked = r.with_diagnostics(&diagnostics);
+        let result =
+            diagnostics.result(accel.comp_frame_rgb8(&checked, self.job.comp, t, comp.background)).map_err(|error| error.to_string()).and_then(|result| result);
+        let image = match result {
+            Ok(Some(frame)) => {
+                let bytes = crate::geometry::size(w, h)?.checked_mul(4).ok_or_else(|| ExportError::Render("packed video byte length overflow".into()))?;
+                if [frame.width, frame.height] != [w, h] || frame.rgba.len() != bytes {
+                    return Err(ExportError::Render("accelerator returned a malformed packed video frame".into()));
+                }
+                self.record_frame_time(i, t0);
+                return Ok(VideoFrame::Packed(frame.rgba));
+            }
+            Ok(None) => r.comp_frame_checked(self.job.comp, t),
+            Err(error) => {
+                log::warn!(target: "effectcraft_export", "packed GPU frame at {:.6}s failed; retrying checked CPU render: {error}", t.seconds());
+                // No failed provisional pixels or cache entries enter the retry.
+                let mut cpu = r.with_accel(None);
+                cpu.opts.backend = Backend::Cpu;
+                cpu.cache = None;
+                cpu.comp_frame_cpu_checked(self.job.comp, t)
+            }
+        }
+        .map_err(|error| ExportError::Render(error.to_string()))?;
+        self.finish_frame(image, i, t0).map(VideoFrame::Float)
+    }
+
     /// GPU frames rendered at once (#879), decided once per batch: with a GPU accelerator every
     /// frame in flight holds its own working textures, so a whole batch rendered at once can
     /// exhaust VRAM (or shared memory, which crashes instead of falling back). `None` when the
@@ -251,7 +326,10 @@ impl<'a> Cx<'a> {
                 if second == first { a } else { interleave(&a, &self.render_at(second).await?, upper_first) }
             }
         };
-        let mut img = img;
+        self.finish_frame(img, i, t0)
+    }
+
+    fn finish_frame(&self, mut img: Image, i: u64, t0: Instant) -> Result<Image> {
         // Color Depth: renders run at the project's depth; another depth quantises the frame.
         let depth = self.job.settings.color_depth;
         if depth != ColorDepth::Current
@@ -260,10 +338,14 @@ impl<'a> Cx<'a> {
             img.quantize(levels);
         }
         let img = self.crop_resize(img)?;
+        self.record_frame_time(i, t0);
+        Ok(img)
+    }
+
+    fn record_frame_time(&self, i: u64, t0: Instant) {
         if let Some(ft) = &self.frame_times {
             ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, t0.elapsed().as_secs_f64()));
         }
-        Ok(img)
     }
 
     /// Output Module ▸ Crop, then Resize.
@@ -811,5 +893,178 @@ mod tests {
         let malformed = Image { width: 4, height: 3, data: vec![[1.0; 4]] };
         assert!(crop(&malformed, 0, 1, 0, 0).is_err());
         assert!(bicubic(&malformed, 2, 2).is_err());
+    }
+}
+
+#[cfg(test)]
+mod packed_rgb8_export_tests {
+    use super::*;
+    use effectcraft_color::Label;
+    use effectcraft_project::render_queue::{Crop, FieldRender, OutputFormat, OutputModule, RenderSettings, Resize};
+    use effectcraft_project::{BitDepth, ItemId, ItemKind, LayerSource, Solid, build};
+    use effectcraft_render::{Accelerator, FrameFailure, NoFootage, OpaqueRgba8Frame};
+    use effectcraft_time::FrameRate;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Good,
+        Unsupported,
+        Error,
+        Diagnostic,
+        Malformed,
+        Deferred,
+        Retired,
+    }
+
+    struct PackedAccel {
+        mode: Mode,
+        calls: AtomicUsize,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl Accelerator for PackedAccel {
+        fn name(&self) -> String {
+            "synthetic packed delivery".into()
+        }
+        fn comp_frame(&self, _: &Renderer, _: ItemId, _: Tick) -> Option<Image> {
+            None
+        }
+        fn supports_effect(&self, _: &str) -> bool {
+            false
+        }
+        fn effects(&self, _: &[effectcraft_render::FxStep], _: &effectcraft_effects::Buf, _: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+        fn available(&self) -> bool {
+            !matches!(self.mode, Mode::Retired)
+        }
+        fn miss_gate(&self) -> Option<Arc<AtomicBool>> {
+            matches!(self.mode, Mode::Deferred).then(|| Arc::new(AtomicBool::new(false)))
+        }
+        fn comp_frame_rgb8(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> std::result::Result<Option<OpaqueRgba8Frame>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            if matches!(self.mode, Mode::Unsupported) {
+                return Ok(None);
+            }
+            if matches!(self.mode, Mode::Error) {
+                return Err("synthetic transfer failure".into());
+            }
+            if matches!(self.mode, Mode::Diagnostic) {
+                r.diagnostics.unwrap().record(FrameFailure {
+                    comp,
+                    layer: effectcraft_project::LayerId(0),
+                    effect_uid: 0,
+                    effect_id: "synthetic.gpu".into(),
+                    time: t,
+                    message: "provisional pixels must be discarded".into(),
+                });
+            }
+            let image = r.with_accel(None).comp_frame_cpu_checked(comp, t).map_err(|error| error.to_string())?;
+            let mut rgba = image.to_rgba8_over(bg);
+            if matches!(self.mode, Mode::Malformed) {
+                rgba.pop();
+            }
+            Ok(Some(OpaqueRgba8Frame { width: image.width, height: image.height, rgba }))
+        }
+    }
+
+    /// The same output settings/inputs run through legacy float delivery and the new
+    /// byte delivery. No native encoder, device, window or audio is needed here.
+    fn compare(mode: Mode, case: usize, depth: BitDepth) -> (usize, usize) {
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = case != 6;
+        p.settings.bit_depth = depth;
+        let mut comp = Comp::new(if case == 7 { 65 } else { 64 }, 48, FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        comp.background = [0.17, 0.31, 0.49];
+        let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [0.8, 0.3, 0.1], width: 16, height: 16, pixel_aspect: 1.0 }));
+        let layer = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (16, 16), None);
+        comp.layers.push(layer);
+        let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let mut settings = RenderSettings::default();
+        let mut output = OutputModule::for_format(OutputFormat::H264);
+        match case {
+            1 => output.crop = Crop { enabled: true, left: 2, ..Default::default() },
+            2 => output.resize = Resize { enabled: true, width: 32, height: 24, lock_aspect: false, ..Default::default() },
+            3 => settings.field_render = FieldRender::UpperFirst,
+            4 => settings.color_depth = ColorDepth::Bpc16,
+            5 => output.channels = Channels::Alpha,
+            8 => settings.resolution = 0.5,
+            _ => {}
+        }
+        let accel = PackedAccel { mode, calls: AtomicUsize::new(0), active: AtomicUsize::new(0), peak: AtomicUsize::new(0) };
+        let mut job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "unused.mp4",
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        job.options.log = RenderLog::PlusPerFrameInfo;
+        let cx = Cx::new(&job);
+        let comp = cx.comp().unwrap();
+        let raster = effectcraft_render::raster_bounds::frame(comp.width, comp.height, settings.resolution, None).unwrap();
+        let [w, h] = crate::geometry::Geometry::new(raster.size[0], raster.size[1], settings.resolution, &output).unwrap().coded;
+        let ks = vec![2, 0, 1];
+        let want: Vec<_> = ks.iter().map(|&k| cx.pixels(&cx.frame(comp, k).unwrap(), comp, output.channels, w, h)).collect();
+        let before = cx.frame_times.as_ref().unwrap().lock().unwrap().len();
+        let actual = effectcraft_render::passes::block_on(cx.video_frames(comp, ks, output.channels, w, h));
+        if matches!(mode, Mode::Malformed) {
+            assert!(actual.unwrap_err().to_string().contains("malformed packed video frame"));
+        } else {
+            assert_eq!(actual.unwrap(), want, "case {case}");
+            let times = cx.frame_times.as_ref().unwrap().lock().unwrap();
+            assert_eq!(times.len() - before, 3, "one log record per delivered frame");
+            assert!(times.iter().all(|(_, t)| t.is_finite() && *t >= 0.0));
+        }
+        (accel.calls.load(Ordering::SeqCst), accel.peak.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn packed_rgb8_export_keeps_pixels_order_logging_and_gpu_admission() {
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+            for case in [0, 8] {
+                let (calls, peak) = compare(Mode::Good, case, depth);
+                assert_eq!(calls, 3);
+                let cap = gpu_inflight(std::env::var(GPU_INFLIGHT_ENV).ok().as_deref());
+                assert!(peak <= cap, "packed renders exceeded GPU admission");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_rgb8_export_preserves_float_transforms_fields_alpha_and_software() {
+        for case in 1..=7 {
+            assert_eq!(compare(Mode::Good, case, BitDepth::Bpc32).0, 0, "case {case}");
+        }
+        for mode in [Mode::Deferred, Mode::Retired] {
+            assert_eq!(compare(mode, 0, BitDepth::Bpc32).0, 0);
+        }
+        assert_eq!(compare(Mode::Unsupported, 0, BitDepth::Bpc32).0, 3);
+    }
+
+    #[test]
+    fn packed_rgb8_export_retries_failures_and_discards_provisional_pixels() {
+        for mode in [Mode::Error, Mode::Diagnostic] {
+            assert_eq!(compare(mode, 0, BitDepth::Bpc32).0, 3);
+        }
+    }
+
+    #[test]
+    fn packed_rgb8_export_rejects_malformed_backend_buffers() {
+        assert!(compare(Mode::Malformed, 0, BitDepth::Bpc32).0 > 0);
     }
 }
