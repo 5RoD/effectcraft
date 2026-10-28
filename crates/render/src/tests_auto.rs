@@ -188,3 +188,62 @@ fn auto_pick_follows_changing_costs() {
     assert!(pick.stats(AutoKey::new(ItemId(7), 1.0, true)).is_none());
     assert!(pick.stats(AutoKey::new(ItemId(7), 0.5, false)).is_none());
 }
+
+#[test]
+fn auto_playback_choice_defers_optional_slow_cpu_probes() {
+    let pick = AutoPick::default();
+    let key = AutoKey::new(ItemId(77), 1.0, true);
+    for _ in 0..AutoPick::WARMUP {
+        pick.record(key, true, 1.0);
+        pick.record(key, false, 100.0);
+    }
+    let mut cpu_probes = 0;
+    for _ in 0..AutoPick::REPROBE * 3 {
+        let gpu = pick.choose_with_reprobe(key, false);
+        cpu_probes += usize::from(!gpu);
+        pick.record(key, gpu, if gpu { 1.0 } else { 100.0 });
+    }
+    assert_eq!(cpu_probes, 0, "optional slow CPU calibration must not interrupt active playback");
+}
+
+#[test]
+fn auto_playback_choice_preserves_warmup_fast_cpu_and_deferred_probe_resume() {
+    for (cpu_ms, gpu_ms, gpu_best) in [(100.0, 1.0, true), (1.0, 100.0, false)] {
+        let normal = AutoPick::default();
+        let playback = AutoPick::default();
+        let key = AutoKey::new(ItemId(78), 1.0, true);
+        for _ in 0..AutoPick::WARMUP * 2 {
+            let ordinary = normal.choose(key);
+            let live = playback.choose_with_reprobe(key, false);
+            assert_eq!(ordinary, live, "initial warm-up changed");
+            normal.record(key, ordinary, if ordinary { gpu_ms } else { cpu_ms });
+            playback.record(key, live, if live { gpu_ms } else { cpu_ms });
+        }
+        let stats = playback.stats(key).unwrap();
+        assert_eq!((stats.cpu_frames, stats.gpu_frames), (AutoPick::WARMUP, AutoPick::WARMUP));
+        for _ in 0..AutoPick::REPROBE * 100 {
+            assert_eq!(playback.choose_with_reprobe(key, false), gpu_best);
+            playback.record(key, gpu_best, if gpu_best { gpu_ms } else { cpu_ms });
+        }
+        assert_eq!(playback.stats(key).unwrap().since_probe, AutoPick::REPROBE * 100);
+        // Only one deferred probe is due when playback stops; no accumulated debt.
+        assert_eq!(playback.choose(key), !gpu_best);
+        playback.record(key, !gpu_best, if gpu_best { cpu_ms } else { gpu_ms });
+        assert_eq!(playback.stats(key).unwrap().since_probe, 0);
+        assert_eq!(playback.choose(key), gpu_best);
+    }
+}
+
+#[test]
+fn auto_playback_choice_still_uses_cpu_when_gpu_declines() {
+    let pick = AutoPick::default();
+    let key = AutoKey::new(ItemId(79), 1.0, true);
+    assert!(pick.choose_with_reprobe(key, false));
+    pick.declined(key);
+    for _ in 0..AutoPick::REPROBE * 3 {
+        assert!(!pick.choose_with_reprobe(key, false));
+        pick.record(key, false, 10.0);
+    }
+    assert!(pick.stats(key).unwrap().declined);
+    assert!(pick.choose(key), "paused calibration must still retry the declined GPU");
+}

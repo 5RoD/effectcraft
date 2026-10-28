@@ -9,7 +9,8 @@
 //! the CPU and GPU frame times and renders on the faster one. Each side is warmed up first
 //! (its first frame, with layer cache misses and texture uploads, is not counted; the fastest of
 //! the next ones starts the average), and the slower side is re-measured every
-//! [`AutoPick::REPROBE`] frames so the choice follows the comp as it changes.
+//! [`AutoPick::REPROBE`] frames so the choice follows the comp as it changes. The viewer
+//! defers optional re-measurements during playback, not the initial warm-up or error fallback.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -69,6 +70,14 @@ impl AutoPick {
 
     /// Render the frame for `key` on the GPU?
     pub fn choose(&self, key: AutoKey) -> bool {
+        self.choose_with_reprobe(key, true)
+    }
+
+    /// Choose the measured faster backend, retaining initial warm-up and fallback.
+    /// Callers with a playback deadline can defer optional probes of the slower side.
+    /// A deferred probe stays due; its frame counter saturates rather than accumulating
+    /// calibration jobs. Pausing resumes calibration once, without a burst of probes.
+    pub fn choose_with_reprobe(&self, key: AutoKey, allow_reprobe: bool) -> bool {
         let Ok(mut m) = self.stats.lock() else { return true };
         if m.len() > Self::MAX_KEYS && !m.contains_key(&key) {
             m.clear();
@@ -87,11 +96,11 @@ impl AutoPick {
             (g, _) => g.is_some(),
         };
         // Periodically re-measure the slower side.
-        if s.since_probe >= Self::REPROBE {
+        if allow_reprobe && s.since_probe >= Self::REPROBE {
             s.since_probe = 0;
             return !gpu_faster;
         }
-        s.since_probe += 1;
+        s.since_probe = s.since_probe.saturating_add(1);
         gpu_faster
     }
 
@@ -160,6 +169,22 @@ impl AutoPick {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn deferred_probe_counter_saturates_and_pausing_resumes_once() {
+        let pick = AutoPick::default();
+        let key = AutoKey::new(ItemId(88), 1.0, true);
+        for _ in 0..AutoPick::WARMUP {
+            pick.record(key, true, 1.0);
+            pick.record(key, false, 100.0);
+        }
+        pick.stats.lock().unwrap().get_mut(&key).unwrap().since_probe = u32::MAX;
+        assert!(pick.choose_with_reprobe(key, false));
+        assert_eq!(pick.stats(key).unwrap().since_probe, u32::MAX);
+        assert!(!pick.choose(key));
+        assert_eq!(pick.stats(key).unwrap().since_probe, 0);
+        assert!(pick.choose(key));
+    }
 
     #[test]
     fn timing_snapshots_are_bounded_deterministic_and_do_not_change_backend_history() {

@@ -1494,7 +1494,13 @@ impl Worker {
             // The browser cannot wait for the GPU to time it (and its CPU path is slow): always
             // the GPU there.
             let auto = if cfg!(target_arch = "wasm32") { None } else { r.frame_auto(a, job.comp, true) };
-            if auto.is_none_or(|(p, key)| p.choose(key)) {
+            if auto.is_none_or(|(p, key)| {
+                // A slow calibration frame can miss many playback deadlines even when
+                // the chosen backend is fast. Keep warm-up/fallback, but resume optional
+                // probes only after playback stops. No cache lock spans a render/choice.
+                let allow_reprobe = self.cache.lock().map(|cache| cache.playhead.is_none()).unwrap_or(false);
+                p.choose_with_reprobe(key, allow_reprobe)
+            }) {
                 let t0 = web_time::Instant::now();
                 match g.within_memory(|| g.render_display(&r, job.comp, job.t)) {
                     Ok(Some(f)) => {
@@ -2387,6 +2393,83 @@ mod tests {
             gpu_display: false,
             disk: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn auto_playback_worker_defers_due_calibration_and_resumes_when_paused() {
+        use effectcraft_engine::{
+            color::Label,
+            project::{Solid, build},
+            render::{Accelerator, AutoKey, AutoPick, Backend},
+            time::FrameRate,
+        };
+
+        let gpu = Gpu::headless();
+        assert!(!std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|value| value == "1") || gpu.is_some());
+        let Some(gpu) = gpu else { return };
+        let mut project = Project::default();
+        project.settings.gpu_acceleration = true;
+        let mut comp = Comp::new(8, 8, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+        let solid = project.add_item(
+            "Original red square",
+            Label::Red,
+            None,
+            ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 4, height: 4, pixel_aspect: 1.0 }),
+        );
+        comp.layers.push(build::layer(&mut project, &comp, "Square", LayerSource::Solid { item: solid }, (4, 4), None));
+        let cid = project.add_item("Playback calibration", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let key = FrameKey { revision: 0, content: 1, comp: cid.0, frame: 0, scale: 1000, view: 0, opts: 0 };
+        let job = Job {
+            key,
+            src: RenderSource {
+                project: Arc::new(project),
+                footage: Arc::new(effectcraft_engine::render::NoFootage),
+                expr: None,
+                layer_cache: Arc::default(),
+                gpu: Some(gpu.clone()),
+                gpu_display: true,
+                disk: None,
+            },
+            comp: cid,
+            t: Tick::ZERO,
+            opts: RenderOpts { backend: Backend::Auto, ..Default::default() },
+            urgent: true,
+            seq: 0,
+            cancel: Arc::default(),
+        };
+        let pick = gpu.auto_pick().unwrap();
+        let auto_key = AutoKey::new(cid, 1.0, true);
+        for _ in 0..AutoPick::WARMUP {
+            pick.record(auto_key, true, 1.0);
+            pick.record(auto_key, false, 100.0);
+        }
+        for _ in 0..AutoPick::REPROBE {
+            assert!(pick.choose(auto_key));
+        }
+        let frames = Frames::default();
+        frames.set_playhead(Some(Playhead { series: key, cur: 0, start: 0, end: 29, step: 1, looping: true }));
+        let worker = frames.worker();
+        let mut expected = None;
+        for _ in 0..3 {
+            let FrameImage::Gpu(frame) = worker.render_job(&job, true).unwrap() else { panic!("playback ran a due slow CPU calibration") };
+            let rgba = gpu.read_display(&frame).unwrap();
+            assert!(rgba.as_chunks::<4>().0.contains(&[255, 0, 0, 255]));
+            if let Some(expected) = &expected {
+                assert_eq!(&rgba, expected);
+            } else {
+                expected = Some(rgba);
+            }
+        }
+        assert_eq!(pick.stats(auto_key).unwrap().cpu_frames, AutoPick::WARMUP);
+        assert_eq!(pick.stats(auto_key).unwrap().since_probe, AutoPick::REPROBE + 3);
+        frames.set_playhead(None);
+        let FrameImage::Cpu(frame) = worker.render_job(&job, true).unwrap() else { panic!("paused viewer did not resume its deferred calibration") };
+        let rgba: Vec<_> = frame.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
+        assert_eq!(Some(rgba), expected);
+        assert_eq!(pick.stats(auto_key).unwrap().cpu_frames, AutoPick::WARMUP + 1);
+        assert_eq!(pick.stats(auto_key).unwrap().since_probe, 0);
+        assert!(matches!(worker.render_job(&job, true).unwrap(), FrameImage::Gpu(_)), "deferred probes accumulated into a burst");
     }
 
     /// #595: prefetch renders the frames the preview reaches first, whatever order they were
