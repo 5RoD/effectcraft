@@ -1,0 +1,268 @@
+use super::{Arc, Buf, EffectHost, EvalCtx, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
+
+/// Layer parameters and audio for effects (see [`effectcraft_effects::EffectHost`]). What it
+/// hands out is in effect space (see [`effect_bounds`]): the other layer's for its pixels, the
+/// running layer's for its own frames and the comp scene.
+pub(crate) struct FxHost<'r, 'a, 'c> {
+    pub(crate) r: &'r Renderer<'a>,
+    pub(crate) ctx: &'c EvalCtx<'a>,
+    pub(crate) layer: &'c Layer,
+    /// Where the stack's effect space starts in layer coordinates (zero on adjustment layers,
+    /// whose effects run on the comp below).
+    pub(crate) origin: [f64; 2],
+    /// Index of the effect being rendered (bounds `self_at` to effects before it).
+    pub(crate) index: usize,
+    pub(crate) original: Option<&'c Buf>,
+}
+
+impl FxHost<'_, '_, '_> {
+    fn integrate_expression(&self, property: &effectcraft_project::Property, at: Tick) -> Result<f64, String> {
+        let expr = self.ctx.expr.ok_or("Speed expression requires an expression evaluator")?;
+        let mut evaluations = 0usize;
+        let mut point = |time: Tick| -> Result<f64, String> {
+            evaluations += 1;
+            if evaluations > 4096 {
+                return Err("Speed expression exceeds the integration work budget; animate Source Frame for an explicit mapping".into());
+            }
+            let ctx = self.ctx.at(self.layer.comp_time(time));
+            match expr.eval(&ctx, self.layer, property, &property.value_at(time))? {
+                effectcraft_keyframe::Value::Scalar(v) if v.is_finite() => Ok(v),
+                _ => Err("Speed expression must return a finite scalar".into()),
+            }
+        };
+        if at == Tick::ZERO {
+            point(Tick::ZERO)?;
+            return Ok(0.0);
+        }
+        let (lo, hi) = if at < Tick::ZERO { (at, Tick::ZERO) } else { (Tick::ZERO, at) };
+        let mut start = lo;
+        let mut area = 0.0;
+        // Split at key boundaries so expressions reading `value` preserve held changes.
+        for end in property.keys.iter().map(|k| k.time).filter(|t| *t > lo && *t < hi).chain(std::iter::once(hi)) {
+            if end < start {
+                return Err("Speed expression keys must be ordered".into());
+            }
+            let duration = (end.0 as i128 - start.0 as i128) as f64;
+            if duration > 0.0 {
+                let average = effectcraft_keyframe::integral::integrate_function(|u| {
+                    let mut time = Tick(start.0.saturating_add((duration * u).round() as i64));
+                    // A held key changes at `end`, but that endpoint has zero area in the
+                    // interval ending there. Sample its left limit rather than the next hold.
+                    if time >= end {
+                        time = Tick(end.0.saturating_sub(1));
+                    }
+                    point(time)
+                })?;
+                area += average * duration;
+                if !area.is_finite() {
+                    return Err("Speed expression integral exceeds finite arithmetic".into());
+                }
+            }
+            start = end;
+        }
+        Ok(if at < Tick::ZERO { -area } else { area })
+    }
+
+    /// Another layer's pixels for a layer parameter, in its effect space; `layer_space`: `buf`
+    /// is still in layer space (its source or its content).
+    fn pixels(&self, other: &Layer, mut buf: Buf, layer_space: bool) -> LayerPixels {
+        let (size, origin) = self.ctx.effect_bounds(other);
+        if layer_space {
+            buf.rebase(origin);
+        }
+        LayerPixels { buf, size }
+    }
+}
+
+/// The comp's camera and first light relative to `layer`, in its layer pixels (see
+/// [`EffectHost::comp_scene`]): the comp camera's view of the layer (as if 3D at its transform),
+/// brought back into the layer's own pixel grid through the inverse of how the layer itself
+/// composites.
+pub(crate) fn comp_scene(ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_effects::CompScene> {
+    let world = ctx.world_matrix(layer);
+    let (cam, _, _) = ctx.camera();
+    let p = (cam * world).0;
+    let back = ctx.layer_to_comp(layer).0.inverse()?.0;
+    let rows = [p[0], p[1], p[3]];
+    let camera: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| back[i][k] * rows[k][j]).sum()));
+    let inv = world.inverse();
+    let light = three_d::light::lights_at(ctx).first().and_then(|l| {
+        let inv = inv.as_ref()?;
+        let pos = inv.apply(l.pos);
+        let dir = inv.apply_vec(l.dir);
+        let len = (dir.x * dir.x + dir.y * dir.y + dir.z * dir.z).sqrt().max(1e-12);
+        let kind = match l.kind {
+            effectcraft_project::LightKind::Parallel => 0,
+            effectcraft_project::LightKind::Ambient => 2,
+            _ => 1,
+        };
+        Some(effectcraft_effects::CompLight { pos: [pos.x, pos.y, pos.z], dir: [dir.x / len, dir.y / len, dir.z / len], color: l.color, kind })
+    });
+    let camera_layer = ctx.comp.active_camera(ctx.time).is_some();
+    Some(effectcraft_effects::CompScene { camera: Some(camera), camera_layer, light })
+}
+
+/// Nesting limit for effects that render layers (other layers, other times).
+pub(crate) const MAX_FX_DEPTH: usize = 8;
+
+impl EffectHost for FxHost<'_, '_, '_> {
+    fn original(&self) -> Option<&Buf> {
+        self.original
+    }
+
+    fn particles(&self) -> Option<&dyn effectcraft_effects::psim::ParticleSim> {
+        self.r.active_accel().and_then(|a| a.particles())
+    }
+    fn layer(&self, id: u64, masks_and_effects: bool) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if (other.id == self.layer.id && masks_and_effects) || self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let sub = self.r.nested();
+        // The cached layer buffer is shared; effects get their own copy.
+        let buf = if masks_and_effects { (*sub.content_buf(self.ctx, other)?).clone() } else { sub.source(self.ctx, other)? };
+        Some(self.pixels(other, buf, true))
+    }
+
+    fn layer_masks(&self, id: u64) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let sub = self.r.nested();
+        let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
+        Some(self.pixels(other, buf, false))
+    }
+
+    fn audio(&self, id: u64, start: f64, frames: usize, rate: u32) -> Option<Vec<f32>> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        let LayerSource::Footage { item } = &other.source else { return None };
+        let ItemKind::Footage(f) = &self.r.project.item(*item)?.kind else { return None };
+        if !f.has_audio {
+            return None;
+        }
+        let st = other.layer_time(Tick::from_seconds_f64(start));
+        self.r.footage.audio(*item, f, st, frames, rate)
+    }
+
+    fn self_at(&self, layer_time: f64, effects: usize) -> Option<Buf> {
+        if !layer_time.is_finite() {
+            return None;
+        }
+        self.self_at_tick(Tick::from_seconds_f64(layer_time), effects)
+    }
+
+    fn self_at_tick(&self, layer_time: Tick, effects: usize) -> Option<Buf> {
+        if self.r.depth > MAX_FX_DEPTH || self.layer.switches.adjustment {
+            return None;
+        }
+        let n = effects.min(self.index);
+        let t = self.layer.comp_time(layer_time);
+        let sub = self.r.nested();
+        sub.layer_input(&self.ctx.at(t), self.layer, n).map(|b| (*b).clone())
+    }
+
+    fn time_ticks(&self) -> Option<(Tick, Tick)> {
+        Some((self.layer.layer_time(self.ctx.time), self.ctx.time))
+    }
+
+    fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {
+        self.r.layer_aux(self.ctx, self.layer)
+    }
+
+    fn params_at(&self, layer_time: f64) -> Option<Params> {
+        let g = self.layer.effects()?.groups().nth(self.index)?;
+        let ctx = self.ctx.at(self.layer.comp_time(Tick::from_seconds_f64(layer_time)));
+        Some(effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(self.layer, pr)))
+    }
+
+    fn integrated_time(&self, parameter: &str, normal: f64, at: Tick) -> Option<Result<Tick, String>> {
+        let property = self.layer.effects()?.groups().nth(self.index)?.prop(parameter)?;
+        if !property.has_expression() && property.keys.len() <= 1 {
+            return None;
+        }
+        Some((|| {
+            if !normal.is_finite() || normal == 0.0 {
+                return Err("rate integration requires a finite nonzero normal rate".into());
+            }
+            if !(Tick::MIN..=Tick::MAX).contains(&at) {
+                return Err("rate integration time exceeds the supported Tick range".into());
+            }
+            let area = if property.has_expression() {
+                self.integrate_expression(property, at)?
+            } else {
+                let curve = match self.r.cache {
+                    Some(cache) => cache.scalar_integral(&self.layer.props, property)?,
+                    None => Arc::new(effectcraft_keyframe::integral::ScalarIntegral::new(&property.keys)?),
+                };
+                if curve.constant_value() == Some(normal) {
+                    return Ok(at);
+                }
+                if curve.constant_value() == Some(-normal) {
+                    let reversed = Tick(at.0.checked_neg().ok_or("reverse rate integration overflows")?);
+                    if !(Tick::MIN..=Tick::MAX).contains(&reversed) {
+                        return Err("reverse rate integration exceeds the supported source-time range".into());
+                    }
+                    return Ok(reversed);
+                }
+                if curve.constant_value() == Some(0.0) {
+                    return Ok(Tick::ZERO);
+                }
+                curve.between(Tick::ZERO, at)?
+            };
+            let ticks = area / normal;
+            if !ticks.is_finite() || ticks < Tick::MIN.0 as f64 || ticks > Tick::MAX.0 as f64 {
+                return Err("integrated rate exceeds the supported source-time range".into());
+            }
+            let result = Tick(ticks.round() as i64);
+            if !(Tick::MIN..=Tick::MAX).contains(&result) {
+                return Err("integrated rate exceeds the supported source-time range after rounding".into());
+            }
+            Ok(result)
+        })())
+    }
+
+    fn comp_scene(&self) -> Option<effectcraft_effects::CompScene> {
+        Some(comp_scene(self.ctx, self.layer)?.rebased(self.origin))
+    }
+
+    fn layer_at(&self, id: u64, comp_time: f64, masks_and_effects: bool) -> Option<LayerPixels> {
+        if !comp_time.is_finite() {
+            return None;
+        }
+        self.layer_at_tick(id, Tick::from_seconds_f64(comp_time), masks_and_effects)
+    }
+
+    fn layer_at_tick(&self, id: u64, comp_time: Tick, masks_and_effects: bool) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if (other.id == self.layer.id && masks_and_effects) || self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let ctx = self.ctx.at(comp_time);
+        let sub = self.r.nested();
+        Some(if masks_and_effects {
+            self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), true)
+        } else if other.id == self.layer.id {
+            self.pixels(other, sub.source(&ctx, other)?, true)
+        } else {
+            // Preserve other-layer reads: time effects historically see source + masks.
+            self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false)
+        })
+    }
+}
+
+/// The Essential Properties overrides of a precomp layer, evaluated at the context time.
+pub fn essential_overrides(ctx: &EvalCtx, layer: &Layer) -> Vec<effectcraft_project::essential::Override> {
+    use effectcraft_project::essential;
+    let over = essential::overridden(layer);
+    let Some(g) = essential::group(layer).filter(|_| !over.is_empty()) else { return vec![] };
+    let mut out = vec![];
+    g.walk("", &mut |_, p| {
+        if over.contains(&p.uid)
+            && let Some(control) = essential::control_of(&p.match_id)
+        {
+            out.push(essential::Override { control, value: ctx.value(layer, p) });
+        }
+    });
+    out
+}

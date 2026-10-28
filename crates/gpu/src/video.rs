@@ -103,8 +103,15 @@ fn upload_inner(e: &mut Enc, frame: &Yuv420Frame, levels: Option<f32>, reduced: 
     if let Some((w, h)) = resize {
         let transform = effectcraft_geom::Mat3::scale(effectcraft_geom::vec2(w as f64 / out.width as f64, h as f64 / out.height as f64));
         let blank = e.zeros(w, h);
-        out =
-            crate::ops::warp_q(e, &blank, &out, &transform, effectcraft_raster::Sampling::Bilinear, effectcraft_color::BlendMode::Normal, 1.0, 0, None, levels);
+        out = crate::ops::warp_q(
+            e,
+            &blank,
+            &out,
+            &transform,
+            crate::ops::WarpOptions { sampling: effectcraft_raster::Sampling::Bilinear, mode: effectcraft_color::BlendMode::Normal, opacity: 1.0, seed: 0 },
+            None,
+            levels,
+        );
     }
     Ok(Some(out))
 }

@@ -5,7 +5,7 @@ use effectcraft_effects::bloom::{BloomError, BloomPlan, plan, validate_input, va
 use effectcraft_effects::{Buf, EffectCtx};
 
 use crate::Gpu;
-use crate::context::{Enc, GpuImage, Params};
+use crate::context::{Enc, GpuImage, KernelImages, Params};
 use crate::effects::GBuf;
 
 pub(crate) const KERNELS: &[&str] = &["bloom_extract", "bloom_reduce", "bloom_finish"];
@@ -37,7 +37,13 @@ fn blur(encoder: &mut Enc, mut current: GpuImage, radii: [usize; 3]) -> GpuImage
             let (lines, count) = if vertical { (current.width, current.height) } else { (current.height, current.width) };
             let mut parameters = Params::default();
             parameters.u[0] = [radius as u32, 0, block, 0];
-            encoder.dispatch(if vertical { "box_v" } else { "box_h" }, &parameters, &current, None, &output, None, (lines.div_ceil(64), count.div_ceil(block)));
+            encoder.dispatch(
+                if vertical { "box_v" } else { "box_h" },
+                &parameters,
+                KernelImages { src: &current, aux: None, out: &output },
+                None,
+                (lines.div_ceil(64), count.div_ceil(block)),
+            );
             std::mem::swap(&mut current, &mut output);
         }
     }

@@ -261,20 +261,19 @@ impl AudioPlayback {
         looping: bool,
         mix_rate: u32,
     ) -> Result<AudioPlayback, String> {
-        Self::start_with_feed(device, src, comp, start, wa, wb, looping, mix_rate, Arc::new(AudioFeed::default()))
+        Self::start_with_feed(device, src, comp, (start, wa, wb), looping, mix_rate, Arc::new(AudioFeed::default()))
     }
 
     pub(crate) fn start_with_feed(
         mut device: Box<dyn AudioDevice>,
         src: RenderSource,
         comp: ItemId,
-        start: Tick,
-        wa: Tick,
-        wb: Tick,
+        timing: (Tick, Tick, Tick),
         looping: bool,
         mix_rate: u32,
         feed: Arc<AudioFeed>,
     ) -> Result<AudioPlayback, String> {
+        let (start, wa, wb) = timing;
         let rate = device_rate(device.sample_rate())?;
         let mix = if mix_rate == 0 { rate } else { mix_rate.clamp(8000, 192_000) };
         let span = PlaySpan::new(start, wa, wb, looping, rate);

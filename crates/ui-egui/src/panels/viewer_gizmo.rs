@@ -581,7 +581,7 @@ pub(crate) fn toolbar(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -
     let mut rotation_target = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         if rect.width() < 100. {
-            let response = egui::ComboBox::from_id_salt("gizmo-compact")
+            let response = craft_ui::ComboBox::from_id_salt("gizmo-compact")
                 .selected_text("3D")
                 .width(44.)
                 .show_ui(ui, |ui| {
@@ -604,7 +604,7 @@ pub(crate) fn toolbar(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -
         }
         ui.horizontal(|ui| {
             if app.ui.tool == Tool::Rotate {
-                let response = egui::ComboBox::from_id_salt("rotation-target")
+                let response = craft_ui::ComboBox::from_id_salt("rotation-target")
                     .selected_text(format!("Set: {:?}", app.ui.viewer.rotation_target))
                     .width(116.)
                     .show_ui(ui, |ui| target_choices(app, ui));
@@ -613,7 +613,8 @@ pub(crate) fn toolbar(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -
                 app.auto.add_response("tools.rotation.target", &response.response, "Set Orientation or Rotation");
             } else {
                 let mode = app.ui.viewer.gizmo;
-                let response = egui::ComboBox::from_id_salt("gizmo-mode").selected_text(format!("{mode:?}")).width(92.).show_ui(ui, |ui| mode_choices(app, ui));
+                let response =
+                    craft_ui::ComboBox::from_id_salt("gizmo-mode").selected_text(format!("{mode:?}")).width(92.).show_ui(ui, |ui| mode_choices(app, ui));
                 response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "3D transform gizmo"));
                 selected = response.inner.flatten();
                 app.auto.add_response("tools.gizmo.mode", &response.response, "3D transform gizmo");
@@ -621,7 +622,7 @@ pub(crate) fn toolbar(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) -
             }
             let current = app.ui.viewer.gizmo_space;
             let response =
-                egui::ComboBox::from_id_salt("gizmo-space").selected_text(format!("{current:?}")).width(70.).show_ui(ui, |ui| space_choices(app, ui));
+                craft_ui::ComboBox::from_id_salt("gizmo-space").selected_text(format!("{current:?}")).width(70.).show_ui(ui, |ui| space_choices(app, ui));
             response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "3D axis space"));
             space = response.inner.flatten();
             app.auto.add_response("tools.gizmo.space", &response.response, "3D axis space");
