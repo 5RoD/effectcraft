@@ -433,3 +433,36 @@ fn analyze_1080p_single_point_speed() {
     assert!(dist(fc.value_at(frame_time(30)).as_vec2(), [990.0, 555.0]) < 0.25);
     assert!(fps > 30.0, "{fps} frames/s");
 }
+
+#[test]
+fn motion_tracking_keeps_all_project_history_and_saved_branches() {
+    let (mut s, _clip, solid) = setup(patch_frames(translate_pose));
+    assert!(s.prefs.general.keep_all_history);
+    s.prefs.general.undo_levels = 1;
+    s.execute("track.motion", json!({})).unwrap();
+    s.execute("track.setPoint", json!({"point": 1, "center": translate_pose(0).0, "featureSize": [36, 36], "searchSize": [80, 80]})).unwrap();
+    s.execute("prop.set", json!({"layer": solid, "path": "transform/opacity", "value": 0.25})).unwrap();
+    assert!(s.undo());
+    s.execute("prop.set", json!({"layer": solid, "path": "transform/opacity", "value": 0.75})).unwrap();
+    let before = s.history_tree();
+    assert!(before.len() > 3);
+    assert!(before.iter().any(|node| node.depth > 0));
+    s.execute("track.analyze", json!({"direction": "forward", "wait": true, "end": 1.0 / FPS as f64})).unwrap();
+    let after = s.history_tree();
+    assert!(
+        before.iter().all(|old| after.iter().any(|new| old.id == new.id)),
+        "Keep All Project History must retain every prior state, including abandoned branches: before={}, after={}",
+        before.len(),
+        after.len()
+    );
+    let text = crate::history_file::encode(&s.project, &s.history, true).unwrap();
+    let restored = crate::history_file::decode(&text, &s.project).unwrap().unwrap();
+    let topology =
+        |nodes: Vec<crate::history::HistoryNode>| nodes.into_iter().map(|n| (n.label, n.parent, n.depth, n.current, n.line, n.future)).collect::<Vec<_>>();
+    assert_eq!(topology(after), topology(restored.tree(&s.project)));
+    s.prefs.general.keep_all_history = false;
+    s.execute("time.set", json!({"time": 0})).unwrap();
+    s.execute("track.analyze", json!({"direction": "forward", "wait": true, "end": 1.0 / FPS as f64})).unwrap();
+    assert_eq!(s.history.undo.len(), 1, "Explicit limited undo remains available");
+    assert_eq!(s.history.branch_states(), 0);
+}
