@@ -168,12 +168,16 @@ pub(crate) fn run_checked(e: &mut Enc, step: &FxStep, input: &Buf, levels: Optio
             crate::deferred::Lookup::Absent => {}
         }
     }
-    let image = e.g.upload_image(&input.img).ok_or("checked GPU effect cannot upload its validated input")?;
-    let resident_input = GBuf { img: image, offset: input.offset, scale: input.scale };
-    let mut output = if bloom.is_some() {
-        crate::bloom::resident(e, &step.ctx, resident_input).map_err(|error| error.to_string())?
+    let mut output = if let Some(plan) = &warp {
+        crate::fx_time::prepared_plan(e, plan)?
     } else {
-        crate::fx_time::prepared(e, resident_input, warp.as_ref())?
+        let image = e.g.upload_image(&input.img).ok_or("checked GPU effect cannot upload its validated input")?;
+        let resident_input = GBuf { img: image, offset: input.offset, scale: input.scale };
+        if bloom.is_some() {
+            crate::bloom::resident(e, &step.ctx, resident_input).map_err(|error| error.to_string())?
+        } else {
+            crate::fx_time::prepared(e, resident_input, None)?
+        }
     };
     if let Some(levels) = levels {
         output.img = ops::quantize(e, &output.img, levels);

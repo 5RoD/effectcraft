@@ -234,8 +234,18 @@ pub(crate) fn checked(e: &mut Enc, id: &str, ctx: &EffectCtx, input: GBuf) -> Re
 }
 
 pub(crate) fn prepared(e: &mut Enc, input: GBuf, plan: Option<&effectcraft_effects::TimewarpPlan>) -> Result<GBuf, String> {
+    match plan {
+        Some(plan) => prepared_plan(e, plan),
+        None => {
+            e.g.check_health()?;
+            Ok(input)
+        }
+    }
+}
+
+/// A validated retiming plan synthesizes from its own frames, not incoming pixels.
+pub(crate) fn prepared_plan(e: &mut Enc, plan: &effectcraft_effects::TimewarpPlan) -> Result<GBuf, String> {
     e.g.check_health()?;
-    let Some(plan) = plan else { return Ok(input) };
     plan.validate()?;
     if !e.g.fits(plan.grid.width, plan.grid.height) {
         return Err("Timewarp GPU: output grid exceeds the device texture limit".into());

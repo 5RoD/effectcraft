@@ -544,3 +544,50 @@ fn timewarp() {
     moving("ec.time.timewarp", &[("speed", n(43.0)), ("matteChannel", e(1)), ("motionBlur/enableMotionBlur", on())], Some("matteLayer"));
     moving("ec.time.timewarp", &[("method", e(1)), ("speed", n(52.0)), ("tuning/buildFromOneImage", on()), ("show", e(1))], Some("matteLayer"));
 }
+
+struct MotionComputeHost;
+
+impl effectcraft_effects::EffectHost for MotionComputeHost {
+    fn layer(&self, _: u64, _: bool) -> Option<effectcraft_effects::LayerPixels> {
+        None
+    }
+    fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+        None
+    }
+    fn self_at(&self, time: f64, _: usize) -> Option<effectcraft_effects::Buf> {
+        let mut image = effectcraft_raster::Image::new(512, 256);
+        let shift = (time * 10.0).round() as i64 * 3;
+        for y in 0..256 {
+            for x in 0..512 {
+                let moved = x as i64 - shift;
+                let checker = ((moved.div_euclid(7) + (y as i64).div_euclid(5)).rem_euclid(2)) as f32;
+                let disc = (moved - 180).pow(2) + (y as i64 - 130).pow(2) < 24 * 24;
+                image.set(x, y, [0.05 + checker * 0.25 + disc as u8 as f32 * 0.3, 0.1 + checker * 0.1, 0.15, 0.7]);
+            }
+        }
+        Some(effectcraft_effects::Buf { img: image, offset: [0.0; 2], scale: 1.0 })
+    }
+}
+
+#[test]
+fn timewarp_does_not_upload_unused_input_for_prepared_sources() {
+    let gpu = crate::tests::gpu();
+    assert!(std::env::var("EFFECTCRAFT_REQUIRE_GPU").as_deref() != Ok("1") || gpu.is_some());
+    let Some(gpu) = gpu else { return };
+    for method in 0..=2 {
+        let parameters = timewarp_parameters(method, 1);
+        let mut context = timewarp_context(&parameters);
+        context.env.host = Some(&MotionComputeHost);
+        context.layer_size = [512.0, 256.0];
+        let input = effectcraft_effects::EffectHost::self_at(&MotionComputeHost, context.time, 0).unwrap();
+        let spec = effectcraft_effects::find(effectcraft_effects::timewarp::ID).unwrap();
+        let expected = effectcraft_effects::apply(spec, &context, input.clone()).unwrap();
+        let before = gpu.context().transfer_stats();
+        let actual = effectcraft_render::Accelerator::effect_checked(gpu, &effectcraft_render::FxStep { spec, ctx: context }, &input, None).unwrap().unwrap();
+        let transferred = gpu.context().transfer_stats().upload_bytes - before.upload_bytes;
+        let expected_bytes = 512 * 256 * if method == 0 { 16 } else { 32 };
+        assert_eq!(transferred, expected_bytes, "GPU Timewarp must upload prepared sources only, using the fastest verified motion backend");
+        let maximum = expected.img.data.iter().zip(&actual.img.data).flat_map(|(a, b)| a.iter().zip(b)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(maximum < 2e-4, "Source-only Timewarp method {method} changed pixels: {maximum}");
+    }
+}
