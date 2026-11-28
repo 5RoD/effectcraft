@@ -6,13 +6,18 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemId};
 use effectcraft_raster::{Image, Px};
+use effectcraft_render::disk_cache::Frame8;
+use effectcraft_render::reads::{FileStamp, ReadFile, ReadFiles, ReadLog};
 use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use filmcraft_frame::{PixelData, VideoFrame};
 use filmcraft_media::{FrameRequest, SharedSource};
+use image::metadata::Orientation;
 
-use crate::convert::{AlphaOp, dynamic_to_image, frame_pixel_count, frame_to_image_in, frame_to_image_scaled};
+use crate::convert::{AlphaOp, dynamic_to_image, frame_pixel_count, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, turned};
+use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
+use crate::reads;
 use crate::{MediaError, Result};
 
 /// Default frame-cache budget: 1 GiB of decoded frames.
@@ -23,24 +28,31 @@ const PLACEHOLDER: &str = "\0missing frame";
 
 /// What a missing image-sequence frame shows: 75 % colour bars (white, yellow, cyan, green,
 /// magenta, red, blue), the usual "no picture here" frame.
-fn colour_bars(w: u32, h: u32) -> Image {
+fn colour_bars(w: u32, h: u32) -> Result<Image> {
     const BARS: [[f32; 3]; 7] = [[1.0, 1.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
     let (w, h) = (w.clamp(1, 16_384), h.clamp(1, 16_384));
+    let len = frame_pixel_count(w, h)?;
     let row: Vec<Px> = (0..w)
         .map(|x| {
             let c = BARS.get((x as usize * BARS.len()) / w as usize).copied().unwrap_or([0.0; 3]);
             [c[0] * 0.75, c[1] * 0.75, c[2] * 0.75, 1.0]
         })
         .collect();
-    Image { width: w, height: h, data: row.repeat(h as usize) }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|e| MediaError::Decode(format!("missing footage placeholder allocation: {e}")))?;
+    for _ in 0..h {
+        data.extend_from_slice(&row);
+    }
+    Ok(Image { width: w, height: h, data })
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     path: Arc<str>,
     frame: i64,
-    /// The alpha interpretation (bits 0–1) and how float values are encoded (bits 2–3: sRGB,
-    /// as stored, a 2.4 power curve): they change the decoded pixels.
+    /// The alpha interpretation (bits 0–1), how float values are encoded (bits 2–3: sRGB, as
+    /// stored, a 2.4 power curve) and a placed PDF / Illustrator page's framing (bit 4,
+    /// [`Footage::placed_page`]): they change the decoded pixels.
     interp: u8,
     matte: [u32; 3],
     /// A movie frame made at this size for a reduced-resolution render ((0, 0): as decoded).
@@ -48,19 +60,40 @@ struct Key {
     /// Raw decoder frames are keyed by native request Tick and shared across interpretations.
     native: bool,
     /// A still at a reduced `size`: the footage's nominal size, which decides whether it is
-    /// resampled (see `Inner::still_at_size`); (0, 0) otherwise.
+    /// resampled (see `Inner::still_at_size`); also at its own size for a placed PDF /
+    /// Illustrator page, which is drawn to fill it ([`Footage::placed_page`]); (0, 0) otherwise.
     nominal: (u32, u32),
+    /// Kept as 8-bit levels ([`FootageSource::frame8`]), not float.
+    q8: bool,
+}
+
+/// A cached frame's pixels: float, or the 8-bit levels an 8 bpc render quantises it to.
+#[derive(Clone)]
+enum Pixels {
+    F32(Arc<Image>),
+    Q8(Arc<Frame8>),
+}
+
+impl Pixels {
+    fn bytes(&self) -> usize {
+        match self {
+            Pixels::F32(img) => img.data.len().saturating_mul(std::mem::size_of::<Px>()),
+            Pixels::Q8(f) => f.rgba.len(),
+        }
+    }
 }
 
 struct Entry {
     data: CachedFrame,
+    /// The files the frame was decoded from (see [`crate::reads`]).
+    files: Arc<ReadFiles>,
     stamp: u64,
     bytes: usize,
 }
 
 #[derive(Clone)]
 enum CachedFrame {
-    Image(Arc<Image>),
+    Converted(Pixels),
     Video(Arc<VideoFrame>),
 }
 
@@ -74,6 +107,10 @@ const CONFORM_VERSION: u32 = 3;
 /// duration comes from the file's header, and a damaged one claiming days of audio had the
 /// conform thread allocate all of it at once (#408).
 const MAX_CONFORM_SECONDS: i64 = 24 * 3600;
+
+/// The sample rates audio is read at; a header outside them is damaged or hostile (#2141).
+const MIN_SAMPLE_RATE: u32 = 1_000;
+const MAX_SAMPLE_RATE: u32 = 768_000;
 
 /// The sample frames of `footage`'s audio at `rate` Hz that a conformed file holds, `None` past
 /// [`MAX_CONFORM_SECONDS`].
@@ -120,33 +157,37 @@ impl Lru {
         self.clock = self.clock.saturating_add(1);
         self.clock
     }
-    fn cached(&mut self, k: &Key) -> Option<CachedFrame> {
+    fn cached(&mut self, k: &Key) -> Option<(CachedFrame, Arc<ReadFiles>)> {
         let stamp = self.next_stamp();
         let e = self.map.get_mut(k)?;
         self.order.remove(&e.stamp);
         e.stamp = stamp;
         self.order.insert(e.stamp, k.clone());
-        Some(e.data.clone())
+        Some((e.data.clone(), e.files.clone()))
     }
-    fn get(&mut self, k: &Key) -> Option<Arc<Image>> {
+
+    fn get(&mut self, k: &Key) -> Option<(Pixels, Arc<ReadFiles>)> {
         match self.cached(k)? {
-            CachedFrame::Image(img) => Some(img),
-            CachedFrame::Video(_) => None,
+            (CachedFrame::Converted(img), files) => Some((img, files)),
+            (CachedFrame::Video(_), _) => None,
         }
     }
-    fn video(&mut self, k: &Key) -> Option<Arc<VideoFrame>> {
+
+    fn video(&mut self, k: &Key) -> Option<(Arc<VideoFrame>, Arc<ReadFiles>)> {
         match self.cached(k)? {
-            CachedFrame::Video(frame) => Some(frame),
-            CachedFrame::Image(_) => None,
+            (CachedFrame::Video(frame), files) => Some((frame, files)),
+            (CachedFrame::Converted(_), _) => None,
         }
     }
-    fn insert(&mut self, k: Key, img: Arc<Image>, budget: usize) {
-        let bytes = img.data.len().saturating_mul(std::mem::size_of::<Px>()).saturating_add(64);
-        self.store(k, CachedFrame::Image(img), bytes, budget);
+
+    fn insert(&mut self, k: Key, img: Pixels, files: Arc<ReadFiles>, budget: usize) {
+        let bytes = img.bytes().saturating_add(64);
+        self.store(k, CachedFrame::Converted(img), files, bytes, budget);
     }
-    fn store(&mut self, k: Key, data: CachedFrame, bytes: usize, budget: usize) {
+
+    fn store(&mut self, k: Key, data: CachedFrame, files: Arc<ReadFiles>, bytes: usize, budget: usize) {
         let stamp = self.next_stamp();
-        if let Some(old) = self.map.insert(k.clone(), Entry { data, stamp, bytes }) {
+        if let Some(old) = self.map.insert(k.clone(), Entry { data, files, stamp, bytes }) {
             self.order.remove(&old.stamp);
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
@@ -167,7 +208,7 @@ impl Lru {
             if let Some(e) = self.map.remove(&k) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
                 if self.spare.len() < MAX_SPARE
-                    && let CachedFrame::Image(img) = e.data
+                    && let CachedFrame::Converted(Pixels::F32(img)) = e.data
                     && let Ok(img) = Arc::try_unwrap(img)
                 {
                     self.spare.push(img.data);
@@ -211,13 +252,49 @@ struct CacheState {
     inflight: HashSet<Key>,
     /// Last frame index requested per movie (sequential-playback detection).
     last: HashMap<Arc<str>, i64>,
+    /// Movies whose frames can't be kept as 8-bit levels (more bits, or shown turned).
+    wide: HashSet<Arc<str>>,
 }
 
-/// One checked source, retained until `forget`.
-type SourceSlot = Arc<OnceLock<Result<SharedSource>>>;
+/// A movie/audio source by path ([`Opened`]), opened by the first caller while the others wait
+/// for it (`Err`: failed to open; not retried until `forget`), with the file's identity as
+/// opened.
+type SourceSlot = Arc<OnceLock<(Result<Opened>, ReadFile)>>;
+
+/// An opened movie/audio source, the turn its picture is shown with and the order its decoded
+/// audio channels arrive in.
+#[derive(Clone)]
+struct Opened {
+    src: SharedSource,
+    turn: Orientation,
+    order: Order,
+}
+
+impl Opened {
+    /// `src` with what its container says: `header` is an MP4/MOV's ftyp and moov (or the whole
+    /// file), `file` the file for other containers' AAC configuration.
+    fn new(src: SharedSource, header: Option<&[u8]>, file: Option<&dyn filmcraft_media::ByteReader>) -> Opened {
+        let turn = header.map_or(Orientation::NoTransforms, crate::probe::video_turn);
+        Opened { order: channel_order(&src, header, file), src, turn }
+    }
+}
+
+/// The order `src`'s audio channels decode in; multichannel AAC's by its configuration, where
+/// the container's header shows it ([`crate::aac::config`]).
+fn channel_order(src: &SharedSource, header: Option<&[u8]>, file: Option<&dyn filmcraft_media::ByteReader>) -> Order {
+    match src.info().audio() {
+        Some(a) if a.codec.contains("AAC") && a.channels > 2 => crate::aac::config(header, file).map_or(Order::Aac, |asc| crate::downmix::aac_order(&asc)),
+        _ => Order::Wav,
+    }
+}
+
+fn open_memory_source(name: &str, bytes: Arc<[u8]>) -> Result<Opened> {
+    let source = filmcraft_codecs::open_bytes(name, bytes.clone())?;
+    Ok(Opened::new(source, Some(&bytes), Some(&filmcraft_media::reader::MemReader(bytes.clone()))))
+}
 
 /// An animated GIF by path, as [`SourceSlot`] (the error message when it failed to load).
-type GifSlot = Arc<OnceLock<std::result::Result<Arc<Anim>, String>>>;
+type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile)>>;
 
 struct Inner {
     /// Opened movie/audio sources by path.
@@ -226,8 +303,9 @@ struct Inner {
     opened: AtomicU64,
     /// In-memory files registered with `add_bytes` (web builds, tests).
     files: Mutex<HashMap<String, Arc<[u8]>>>,
-    /// Parsed 3D models by path (`None`: failed to load; not retried until `forget`).
-    models: Mutex<HashMap<String, Option<Arc<effectcraft_model::Model>>>>,
+    /// Parsed 3D models by path (`None`: failed to load; not retried until `forget`), with the
+    /// files read for them (the model's and the resources it names).
+    models: Mutex<HashMap<String, (Option<Arc<effectcraft_model::Model>>, Arc<ReadFiles>)>>,
     /// Decoded animated GIFs and WebPs by path, loaded by the first caller while the others wait (an
     /// `Err` is not retried until `forget`).
     gifs: Mutex<HashMap<Arc<str>, GifSlot>>,
@@ -253,6 +331,25 @@ struct Inner {
     /// Movies that failed to open or decode (path to a readable reason; see
     /// [`FootageSource::problem`]). The first failure of a file is logged, later ones are not.
     problems: Mutex<HashMap<Arc<str>, String>>,
+    /// OpenEXR footage (by path) whose channels effects read (EXtractoR, Cryptomatte, the 3D
+    /// Channel effects): its pictures come from the same cached decode (#474).
+    aux_footage: Mutex<AuxFootage>,
+}
+
+/// Footage whose channels effects read ([`Inner::aux_footage`]), by [`Footage::path`].
+#[derive(Default)]
+struct AuxFootage {
+    /// What the project says ([`FootageSource::set_aux_footage`]).
+    given: HashSet<String>,
+    /// Read through [`FootageSource::aux`] but not given (a reader the project doesn't name, or
+    /// a source that never gives a set). Cleared with each new set.
+    learned: HashSet<String>,
+}
+
+impl AuxFootage {
+    fn contains(&self, path: &str) -> bool {
+        self.given.contains(path) || self.learned.contains(path)
+    }
 }
 
 /// Decodes footage for the renderer: stills, image sequences and movies (FilmCraft codecs), plus
@@ -336,6 +433,7 @@ impl MediaPool {
                 conforming: Mutex::default(),
                 conform_failed: Mutex::default(),
                 problems: Mutex::default(),
+                aux_footage: Mutex::default(),
             }),
         }
     }
@@ -387,7 +485,8 @@ impl MediaPool {
         lock(&self.inner.problems).clear();
     }
 
-    /// Forget a file (after it changed on disk, or to retry a file that failed to open).
+    /// Forget a file (after it changed on disk or its project closed, or to retry a file that
+    /// failed to open). A decode of any file in flight meanwhile keeps nothing.
     pub fn forget(&self, path: &str) {
         lock(&self.inner.sources).remove(path);
         lock(&self.inner.models).remove(path);
@@ -400,6 +499,7 @@ impl MediaPool {
             c.lru.remove(&k);
         }
         c.last.remove(path);
+        c.wide.remove(path);
         drop(c);
         crate::exr_channels::forget(path);
     }
@@ -413,6 +513,21 @@ impl MediaPool {
     /// Decode (or fetch from cache) the frame of `footage` at source time `t`.
     pub fn frame_at(&self, footage: &Footage, t: Tick) -> Result<Arc<Image>> {
         Inner::frame_at(&self.inner, footage, t, true, None, FloatCurve::Srgb)
+    }
+
+    /// [`FootageSource::frame8`]: `None` (the renderer then asks for the float frame) for
+    /// anything but an 8-bit movie frame shown as decoded, and on errors.
+    fn frame8_of(&self, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Frame8>> {
+        if footage.missing || footage.kind != FootageKind::Video || gif_anim::is_animated(footage) {
+            return None;
+        }
+        if lock(&self.inner.cache).wide.contains(footage.path.as_str()) {
+            return None;
+        }
+        match Inner::frame_px(&self.inner, footage, t, true, None, float, true, None) {
+            Ok(Pixels::Q8(f)) => Some(f),
+            _ => None,
+        }
     }
 
     /// [`FootageSource::frame`] / [`FootageSource::frame_at_size`]: `None` (logged) on errors.
@@ -443,11 +558,13 @@ impl MediaPool {
     }
 
     /// The conformed-audio file of `path` at `rate` (named by a hash of the path, size and
-    /// modification time, so an edited file conforms again, and of `CONFORM_VERSION`).
+    /// modification time, so an edited file conforms again, and of `CONFORM_VERSION`). Notes
+    /// `path` as read with that identity (see [`crate::reads`]): its samples come from it.
     pub fn conformed_path(&self, path: &str, rate: u32) -> Option<std::path::PathBuf> {
         use std::hash::{Hash, Hasher};
         let folder = lock(&self.inner.conform).clone()?;
         let meta = std::fs::metadata(path).ok()?;
+        reads::note(ReadFile::new(path, FileStamp::of_metadata(&meta)));
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (CONFORM_VERSION, path, meta.len(), meta.modified().ok()).hash(&mut h);
         Some(folder.join(format!("{:016x}_{rate}.ecaf", h.finish())))
@@ -565,18 +682,23 @@ impl MediaPool {
     /// [`MediaPool::decode_audio`], failing when the source can't be opened or read.
     fn try_decode_audio(&self, footage: &Footage, start: Tick, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
         let path: Arc<str> = footage.path.as_str().into();
-        let src = self.inner.source(&path).map_err(|e| e.to_string())?;
+        let Opened { src, order, .. } = self.inner.opened(&path).map_err(|e| e.to_string())?;
         let s0 = start.to_units_floor(rate as i64);
         let native = src.info().audio().map_or(rate, |a| a.sample_rate);
+        // The header's rate scales the samples read: 0xFFFFFFFF Hz made one conform chunk about
+        // 47 GB (#2141). Real audio is 1–768 kHz.
+        if native != 0 && !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&native) {
+            return Err(format!("a sample rate of {native} Hz is outside {MIN_SAMPLE_RATE}–{MAX_SAMPLE_RATE} Hz"));
+        }
         if native == 0 || rate == 0 || native == rate {
-            return read_stereo(&src, s0, frames, rate);
+            return read_stereo(&src, &order, s0, frames, rate);
         }
         // Output sample `n` sits at source position n × native / rate.
         let (native_i, rate_i) = (i128::from(native), i128::from(rate));
         let first = (i128::from(s0) * native_i).div_euclid(rate_i);
         let last = ((i128::from(s0) + frames as i128) * native_i).div_euclid(rate_i) + 1;
         let (Ok(first64), Ok(count)) = (i64::try_from(first), usize::try_from(last - first + 1)) else { return Ok(vec![0.0; frames * 2]) };
-        let buf = read_stereo(&src, first64, count, native)?;
+        let buf = read_stereo(&src, &order, first64, count, native)?;
         let mut out = Vec::with_capacity(frames * 2);
         for k in 0..frames as i128 {
             let pos = (i128::from(s0) + k) * native_i;
@@ -611,16 +733,20 @@ impl Inner {
 
     /// A 3D model file and its sibling resources (buffers, textures, MTL files), parsed once.
     fn model(&self, path: &str) -> Option<Arc<effectcraft_model::Model>> {
-        if let Some(m) = lock(&self.models).get(path) {
-            return m.clone();
+        let found = lock(&self.models).get(path).cloned();
+        if let Some((m, files)) = found {
+            reads::note_all(&files);
+            return m;
         }
-        let loaded = self.read(path).map_err(|e| e.to_string()).and_then(|bytes| {
-            // Files the model names are read only when local or on the model's own network share.
-            let resolve = |uri: &str| -> Option<Vec<u8>> {
-                let p = craft_docpath::resolve_absolute(uri, Some(std::path::Path::new(path))).ok()?;
-                self.read(&p.to_string_lossy()).ok().map(|b| b.to_vec())
-            };
-            effectcraft_model::load(path, &bytes, &resolve).map_err(|e| e.to_string())
+        let (loaded, files) = reads::captured(|| {
+            self.read(path).map_err(|e| e.to_string()).and_then(|bytes| {
+                // Files the model names are read only when local or on the model's own network share.
+                let resolve = |uri: &str| -> Option<Vec<u8>> {
+                    let p = craft_docpath::resolve_absolute(uri, Some(std::path::Path::new(path))).ok()?;
+                    self.read(&p.to_string_lossy()).ok().map(|b| b.to_vec())
+                };
+                effectcraft_model::load(path, &bytes, &resolve).map_err(|e| e.to_string())
+            })
         });
         let m = match loaded {
             Ok(m) => Some(Arc::new(m)),
@@ -629,46 +755,67 @@ impl Inner {
                 None
             }
         };
-        lock(&self.models).entry(path.to_string()).or_insert(m).clone()
+        let (m, files) = lock(&self.models).entry(path.to_string()).or_insert((m, Arc::new(files))).clone();
+        reads::note_all(&files);
+        m
     }
 
+    /// The bytes of the file at `path`, noted as read (see [`crate::reads`]).
     fn read(&self, path: &str) -> Result<Arc<[u8]>> {
-        if let Some(b) = lock(&self.files).get(path) {
-            return Ok(b.clone());
-        }
-        crate::reader::read_bounded(std::path::Path::new(path)).map(Into::into)
+        let (bytes, file) = self.read_file(path);
+        reads::note(file);
+        bytes
     }
 
-    /// The opened movie/audio source for `path`. The first caller opens it, outside the map's
-    /// lock (reading and parsing a large file takes a moment; FLAC, MP3, Ogg and AIFF files are
-    /// decoded whole); callers asking for the same file meanwhile wait for that instead of opening
-    /// it again: a preview's frame workers, audio feeder, conform and waveform threads each
-    /// decoded a long FLAC in full at once (#408).
-    fn source(&self, path: &Arc<str>) -> Result<SharedSource> {
+    /// The bytes of the file at `path` and its identity as read ([`FileStamp::Missing`] when it
+    /// can't be read), not noted.
+    fn read_file(&self, path: &str) -> (Result<Arc<[u8]>>, ReadFile) {
+        let in_memory = lock(&self.files).get(path).cloned();
+        if let Some(b) = in_memory {
+            return (Ok(b), ReadFile::new(path, FileStamp::Virtual));
+        }
+        match crate::read_regular_file_stamped(std::path::Path::new(path)) {
+            Ok((bytes, stamp)) => (Ok(bytes.into()), ReadFile::new(path, stamp)),
+            Err(e) => (Err(e), ReadFile::new(path, FileStamp::Missing)),
+        }
+    }
+
+    /// The first caller opens a source outside the map lock. Cache failures until the caller
+    /// forgets the file, and report the original error instead of rereading a broken movie.
+    fn opened(&self, path: &Arc<str>) -> Result<Opened> {
         let slot = lock(&self.sources).entry(path.clone()).or_default().clone();
-        slot.get_or_init(|| {
-            self.opened.fetch_add(1, Ordering::Relaxed);
-            let opened = (|| {
-                let in_memory = lock(&self.files).get(&**path).cloned();
-                let file = std::path::Path::new(&**path);
-                if in_memory.is_none()
-                    && let Some(source) = crate::reader::open_container(file)?
-                {
-                    return Ok(source);
-                }
-                let bytes = match in_memory {
-                    Some(bytes) => bytes,
-                    None => self.read(path)?,
-                };
-                let name = file.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-                filmcraft_codecs::open_bytes(&name, bytes).map_err(MediaError::from)
-            })();
+        let (opened, file) = slot.get_or_init(|| {
+            let (opened, file) = self.open(path);
             if let Err(error) = &opened {
                 self.note_problem(path, "", error);
             }
-            opened
-        })
-        .clone()
+            (opened, file)
+        });
+        reads::note(file.clone());
+        opened.clone()
+    }
+
+    fn open(&self, path: &Arc<str>) -> (Result<Opened>, ReadFile) {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        let file = std::path::Path::new(&**path);
+        let name = file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        let in_memory = lock(&self.files).get(&**path).cloned();
+        if let Some(bytes) = in_memory {
+            return (open_memory_source(&name, bytes), ReadFile::new(path.clone(), FileStamp::Virtual));
+        }
+        let reader = match crate::reader::FileReader::open(file) {
+            Ok(reader) => Arc::new(reader),
+            Err(error) => return (Err(error), ReadFile::new(path.clone(), FileStamp::Missing)),
+        };
+        let stamp = ReadFile::new(path.clone(), reader.stamp());
+        let opened = (|| {
+            if let Some(source) = reader.open_source(false)? {
+                let header = reader.movie_header();
+                return Ok(Opened::new(source, header.as_deref(), Some(&*reader)));
+            }
+            open_memory_source(&name, reader.read_bounded()?.into())
+        })();
+        (opened, stamp)
     }
 
     /// Remember why the movie at `path` cannot be shown (`codec` is the footage's, when known)
@@ -689,13 +836,15 @@ impl Inner {
     /// map's lock; callers asking for the same file meanwhile wait for that.
     fn gif(&self, path: &Arc<str>) -> Result<Arc<Anim>> {
         let slot = lock(&self.gifs).entry(path.clone()).or_default().clone();
-        let loaded = slot.get_or_init(|| {
-            let loaded = self.read(path).and_then(|bytes| Anim::load(&bytes));
-            loaded.map(Arc::new).map_err(|e| {
+        let (loaded, file) = slot.get_or_init(|| {
+            let (bytes, file) = self.read_file(path);
+            let loaded = bytes.and_then(|bytes| Anim::load(&bytes)).map(Arc::new).map_err(|e| {
                 log::warn!("media: cannot decode {path}: {e}");
                 e.to_string()
-            })
+            });
+            (loaded, file)
         });
+        reads::note(file.clone());
         loaded.clone().map_err(|e| MediaError::Decode(format!("{path}: {e}")))
     }
 
@@ -710,10 +859,19 @@ impl Inner {
     /// Number of frames in `d` at `rate` (rounded).
     fn frame_count(rate: FrameRate, d: Tick) -> i64 {
         let den = TICKS_PER_SECOND as i128 * rate.den as i128;
-        ((d.0 as i128 * rate.num as i128 + den / 2) / den) as i64
+        let frames = (d.0 as i128 * rate.num as i128 + den / 2).checked_div(den).unwrap_or(0);
+        i64::try_from(frames.max(0)).unwrap_or(i64::MAX)
     }
 
-    fn locate(footage: &Footage, t: Tick, float: FloatCurve) -> Loc {
+    /// Where the frame of `footage` at `t` comes from (file, frame or media time) and its cache
+    /// key, at the footage's own size.
+    fn locate(footage: &Footage, t: Tick, float: FloatCurve) -> Result<Loc> {
+        let valid = |rate: FrameRate| rate.num > 0 && rate.den > 0;
+        if matches!(footage.kind, FootageKind::Video | FootageKind::Audio | FootageKind::Sequence)
+            && (!valid(footage.frame_rate) || footage.native_rate.is_some_and(|r| !valid(r)))
+        {
+            return Err(MediaError::Decode(format!("{}: invalid footage frame rate", footage.path)));
+        }
         let alpha = match footage.alpha {
             AlphaMode::Straight => 0,
             AlphaMode::Premultiplied => 1,
@@ -725,15 +883,16 @@ impl Inner {
                 FloatCurve::Srgb => 0,
                 FloatCurve::Linear => 1,
                 FloatCurve::Gamma24 => 2,
-            } << 2);
+            } << 2)
+            | (u8::from(footage.placed_page) << 4);
         let matte = if footage.alpha == AlphaMode::Premultiplied { footage.premul_color.map(f32::to_bits) } else { [0; 3] };
-        let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), native: false, nominal: (0, 0) };
-        match footage.kind {
+        let key = |path: &str, frame| Key { path: path.into(), frame, interp, matte, size: (0, 0), native: false, nominal: (0, 0), q8: false };
+        Ok(match footage.kind {
             FootageKind::Sequence if !footage.sequence.is_empty() => {
                 let i = Self::frame_index(footage.frame_rate, t, footage.sequence_frames(), footage.loop_count);
-                match footage.sequence_file(i) {
+                match footage.sequence_file_held(i) {
                     Some(path) => Loc { key: key(path, 0), media_t: None, float },
-                    // A gap in the numbering: colour bars, as in After Effects.
+                    // No file at or before the frame: colour bars.
                     None => Loc { key: key(PLACEHOLDER, ((footage.width as i64) << 32) | footage.height as i64), media_t: None, float },
                 }
             }
@@ -756,16 +915,39 @@ impl Inner {
                 let mt = native.tick_of(i) + if gif_anim::is_animated(footage) { Tick(native.frame_duration().0 / 2) } else { Tick::ZERO };
                 Loc { key: key(&footage.path, i), media_t: Some(mt), float }
             }
-        }
+        })
     }
 
     /// The frame of `footage` at `t`, resampled to `size` (see [`FootageSource::frame_at_size`]):
     /// a movie's made at that size directly, a still's resampled once and kept at that size.
     fn frame_at(self: &Arc<Self>, footage: &Footage, t: Tick, playback: bool, size: Option<(u32, u32)>, float: FloatCurve) -> Result<Arc<Image>> {
+        match Self::frame_px(self, footage, t, playback, size, float, false, None)? {
+            Pixels::F32(img) => Ok(img),
+            // (a float request's key never holds 8-bit levels)
+            Pixels::Q8(_) => Err(MediaError::Decode(format!("{}: 8-bit frame for a float request", footage.path))),
+        }
+    }
+
+    /// [`Self::frame_at`], kept as 8-bit levels when `q8` is set and the frame has 8 bits (a
+    /// float frame under the float key otherwise, and the movie is remembered as `wide`).
+    /// A read-ahead carries the same identity it had when queued. Forgetting a source (or
+    /// purging the pool) invalidates both decoded work in flight and work still waiting to start.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_px(
+        self: &Arc<Self>,
+        footage: &Footage,
+        t: Tick,
+        playback: bool,
+        size: Option<(u32, u32)>,
+        float: FloatCurve,
+        q8: bool,
+        since: Option<Arc<()>>,
+    ) -> Result<Pixels> {
         if !footage.has_video {
             return Err(MediaError::Unsupported(format!("{}: no video", footage.path)));
         }
-        let mut loc = Self::locate(footage, t, float);
+        let mut loc = Self::locate(footage, t, float)?;
+        loc.key.q8 = q8;
         let movie = loc.media_t.is_some();
         // A still asked for at its own size is the unsized frame (one decode, one entry).
         if let Some(size) = size.filter(|s| movie || *s != (footage.width, footage.height)) {
@@ -774,22 +956,27 @@ impl Inner {
                 loc.key.nominal = (footage.width, footage.height);
             }
         }
+        // A placed PDF / Illustrator page is drawn to fill the footage's size (`layered::decode`,
+        // #3099): two items of one file stored at different sizes have different pixels.
+        if footage.placed_page && !movie {
+            loc.key.nominal = (footage.width, footage.height);
+        }
         let mut c = lock(&self.cache);
         // sequential playback of a movie: read the next frame ahead
         if playback && movie {
-            let prev = c.last.insert(loc.key.path.clone(), loc.key.frame);
-            if prev == Some(loc.key.frame - 1) && self.read_ahead.load(Ordering::Relaxed) {
-                let next_t = t + footage.frame_rate.frame_duration();
-                let mut next = Self::locate(footage, next_t, float);
-                next.key.size = loc.key.size;
-                if next.key != loc.key && !c.lru.map.contains_key(&next.key) && !c.inflight.contains(&next.key) {
-                    self.prefetch(footage, next_t, size, float);
-                }
-            }
+            self.prefetch_next(&mut c, &loc, footage, t, size, float);
         }
+        let epoch = since.unwrap_or_else(|| c.epoch.clone());
+        // (Each exit notes the files the frame came from, see `crate::reads`; a cached frame
+        // notes those it was decoded from, without touching them.)
         loop {
-            if let Some(img) = c.lru.get(&loc.key) {
+            if !Arc::ptr_eq(&epoch, &c.epoch) {
+                return Err(MediaError::Cancelled);
+            }
+            if let Some((img, files)) = c.lru.get(&loc.key) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
+                drop(c);
+                reads::note_all(&files);
                 return Ok(img);
             }
             if !c.inflight.contains(&loc.key) {
@@ -802,26 +989,48 @@ impl Inner {
             if rayon::current_thread_index().is_some() {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 drop(c);
-                return self.decode(&loc, footage).map(Arc::new).inspect_err(|e| self.note_problem(&loc.key.path, &footage.codec, e));
+                let (img, files) = reads::captured(|| self.decode(&loc, footage).inspect_err(|e| self.note_problem(&loc.key.path, &footage.codec, e)));
+                reads::note_all(&files);
+                return img;
             }
             c = self.done.wait(c).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         c.inflight.insert(loc.key.clone());
-        let epoch = c.epoch.clone();
         drop(c);
         let _guard = Inflight { inner: self, key: loc.key.clone() };
-        let img = Arc::new(self.decode(&loc, footage).inspect_err(|e| self.note_problem(&loc.key.path, &footage.codec, e))?);
+        let (img, files) = reads::captured(|| self.decode(&loc, footage).inspect_err(|e| self.note_problem(&loc.key.path, &footage.codec, e)));
+        reads::note_all(&files);
+        let img = img?;
         let mut c = lock(&self.cache);
-        if Arc::ptr_eq(&epoch, &c.epoch) {
-            c.lru.insert(loc.key, img.clone(), self.budget());
+        if !Arc::ptr_eq(&epoch, &c.epoch) {
+            return Ok(img);
         }
-        drop(c);
+        if q8 && let Pixels::F32(_) = img {
+            // not 8-bit: kept as the float frame it is, which the renderer asks for next
+            c.wide.insert(loc.key.path.clone());
+            loc.key.q8 = false;
+        }
+        c.lru.insert(loc.key, img.clone(), Arc::new(files), self.budget());
         Ok(img)
     }
 
+    /// Sequential playback of a movie (`loc`, at `t`): read the frame after it ahead.
+    fn prefetch_next(self: &Arc<Self>, c: &mut CacheState, loc: &Loc, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) {
+        let prev = c.last.insert(loc.key.path.clone(), loc.key.frame);
+        if prev == loc.key.frame.checked_sub(1) && self.read_ahead.load(Ordering::Relaxed) {
+            let next_t = t + footage.frame_rate.frame_duration();
+            let Ok(mut next) = Self::locate(footage, next_t, float) else { return };
+            next.key.size = loc.key.size;
+            next.key.q8 = loc.key.q8;
+            if next.key != loc.key && !c.lru.map.contains_key(&next.key) && !c.inflight.contains(&next.key) {
+                self.prefetch(footage, next_t, size, float, loc.key.q8, c.epoch.clone());
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    fn prefetch(self: &Arc<Self>, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) {
+    fn prefetch(self: &Arc<Self>, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve, q8: bool, epoch: Arc<()>) {
         // A plain thread, not a rayon job: the decode below parallelises with rayon itself.
         // Optional read-ahead must not pile up threads or panic when the OS refuses one.
         if let Err(error) = self.launch_read_ahead(|| {
@@ -830,7 +1039,9 @@ impl Inner {
                 .name("ec-media-ahead".into())
                 .spawn(move || {
                     let _guard = ReadAhead(&me);
-                    if let Err(error) = me.frame_at(&f, t, false, size, float) {
+                    if let Err(error) = me.frame_px(&f, t, false, size, float, q8, Some(epoch))
+                        && !matches!(error, MediaError::Cancelled)
+                    {
                         log::warn!("media read-ahead failed: {error}; the frame will be retried on request");
                     }
                 })
@@ -858,7 +1069,7 @@ impl Inner {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn prefetch(self: &Arc<Self>, _footage: &Footage, _t: Tick, _size: Option<(u32, u32)>, _float: FloatCurve) {}
+    fn prefetch(self: &Arc<Self>, _footage: &Footage, _t: Tick, _size: Option<(u32, u32)>, _float: FloatCurve, _q8: bool, _epoch: Arc<()>) {}
 
     /// A still (image file or sequence frame) at `loc.key.size` when one is set: resampled as the
     /// renderer would ([`FootageSource::frame_at_size`]), so the pool keeps the reduced frame and a
@@ -875,20 +1086,24 @@ impl Inner {
         effectcraft_raster::resample(&img, w, h)
     }
 
-    fn decode(&self, loc: &Loc, footage: &Footage) -> Result<Image> {
+    fn decode(&self, loc: &Loc, footage: &Footage) -> Result<Pixels> {
         match loc.media_t {
-            None => self.decode_still(loc, footage).map(|img| Self::still_at_size(img, loc, footage)),
+            None => self.decode_still(loc, footage).map(|img| Pixels::F32(Arc::new(Self::still_at_size(img, loc, footage)))),
             Some(_) => self.decode_media(loc, footage),
         }
     }
 
+    /// Decodes the still image at `loc` and applies the footage alpha and float handling.
+    /// A placeholder path decodes to colour bars.
     fn decode_still(&self, loc: &Loc, footage: &Footage) -> Result<Image> {
         let op = AlphaOp::of(footage, loc.float);
         let path = &loc.key.path;
         if &**path == PLACEHOLDER {
-            return Ok(colour_bars(footage.width, footage.height));
+            return colour_bars(footage.width, footage.height);
         }
-        let bytes = self.read(path)?;
+        let (bytes, file) = self.read_file(path);
+        reads::note(file.clone());
+        let bytes = bytes?;
         if let Some(img) = crate::dpx::decode(path, &bytes)? {
             return Ok(dynamic_to_image(&img, op));
         }
@@ -902,39 +1117,60 @@ impl Inner {
         {
             return Err(MediaError::Decode(format!("{path}: {why}")));
         }
-        let loaded = crate::probe::load_oriented(&bytes, crate::still_format(path, &bytes));
-        let img = match loaded {
-            Ok(img) => img,
+        // An effect reads this footage's channels: the picture is made of the same decode (#474).
+        let shared = lock(&self.aux_footage).contains(&footage.path);
+        if shared
+            && path.to_ascii_lowercase().ends_with(".exr")
+            && let Some(img) = crate::exr_channels::cached_picture(path, bytes.clone(), &file, op)
+        {
+            return Ok(img);
+        }
+        #[cfg(test)]
+        crate::exr_channels::count_decode(false);
+        match crate::probe::load_oriented(&bytes, crate::still_format(path, &bytes)) {
+            Ok(img) => Ok(dynamic_to_image(&img, op)),
+            // Over the size limit: the layered fallback would allocate its planes anyway.
+            Err(e @ image::ImageError::Limits(_)) => Err(MediaError::Decode(format!("{path}: {e}"))),
             // A multi-layer OpenEXR file without an unnamed RGB layer: its colour layer.
-            Err(e) => crate::exr_channels::cached_layered_image(path, bytes).ok_or_else(|| MediaError::Decode(format!("{path}: {e}")))?,
-        };
-        Ok(dynamic_to_image(&img, op))
+            Err(e) => crate::exr_channels::layered_picture(path, bytes, &file, op, shared)
+                .map_err(|why| MediaError::Decode(format!("{path}: {}", why.unwrap_or_else(|| e.to_string())))),
+        }
     }
 
-    fn decode_media(&self, loc: &Loc, footage: &Footage) -> Result<Image> {
+    fn decode_media(&self, loc: &Loc, footage: &Footage) -> Result<Pixels> {
         let op = AlphaOp::of(footage, loc.float);
         let path = &loc.key.path;
+        let f32 = |img| Pixels::F32(Arc::new(img));
         match loc.media_t {
-            None => self.decode_still(loc, footage),
+            None => self.decode_still(loc, footage).map(f32),
             Some(mt) if gif_anim::is_animated(footage) => {
                 let anim = self.gif(path)?;
                 let frame = anim.frame_at(Tick(mt.0)).ok_or_else(|| MediaError::Decode(format!("{path}: no frames")))?;
-                Ok(dynamic_to_image(frame, op))
+                Ok(f32(dynamic_to_image(frame, op)))
             }
             Some(mt) => {
+                let turn = self.opened(path)?.turn;
                 let vf = self.video_frame(path, mt)?;
                 let _timing = crate::hardware::conversion_timer();
+                // The render's dimensions refer to the displayed picture, not the native planes.
+                let side = |(w, h): (u32, u32)| if crate::probe::swaps_sides(turn) { (h, w) } else { (w, h) };
                 // A reduced-resolution render's frame, made at its size (a frame of the footage's
                 // own size only, as the renderer resamples only those).
                 let (w, h) = loc.key.size;
                 if w > 0
-                    && (vf.width, vf.height) == (footage.width, footage.height)
-                    && let Some(img) = frame_to_image_scaled(&vf, w, h)?
+                    && side((vf.width, vf.height)) == (footage.width, footage.height)
+                    && let Some(img) = frame_to_image_scaled(&vf, side((w, h)).0, side((w, h)).1)?
                 {
-                    return Ok(img);
+                    return Ok(f32(turned(img, turn)?));
+                }
+                if loc.key.q8
+                    && turn == Orientation::NoTransforms
+                    && let Some(f) = frame_to_rgba8(&vf, op)?
+                {
+                    return Ok(Pixels::Q8(Arc::new(f)));
                 }
                 let buf = lock(&self.cache).lru.take_spare(frame_pixel_count(vf.width, vf.height)?);
-                frame_to_image_in(&vf, op, buf)
+                Ok(f32(turned(frame_to_image_in(&vf, op, buf)?, turn)?))
             }
         }
     }
@@ -942,9 +1178,9 @@ impl Inner {
     /// CPU and GPU readers share the same raw-frame cache and inflight requests. In particular,
     /// prefetch revisiting a frame must not seek a hardware decoder back through its GOP.
     fn video_frame(&self, path: &Arc<str>, t: Tick) -> Result<Arc<VideoFrame>> {
-        let key = Key { path: path.clone(), frame: t.0, interp: 0, matte: [0; 3], size: (0, 0), native: true, nominal: (0, 0) };
+        let key = Key { path: path.clone(), frame: t.0, interp: 0, matte: [0; 3], size: (0, 0), native: true, nominal: (0, 0), q8: false };
         self.cached_video_frame(key, || {
-            let src = self.source(path)?;
+            let src = self.opened(path)?.src;
             let _timing = crate::hardware::decode_timer();
             src.video_frame(FrameRequest::full(filmcraft_time::Tick(t.0))).map_err(MediaError::from)
         })
@@ -953,7 +1189,9 @@ impl Inner {
     fn cached_video_frame(&self, key: Key, read: impl FnOnce() -> Result<Arc<VideoFrame>>) -> Result<Arc<VideoFrame>> {
         let mut c = lock(&self.cache);
         loop {
-            if let Some(frame) = c.lru.video(&key) {
+            if let Some((frame, files)) = c.lru.video(&key) {
+                drop(c);
+                reads::note_all(&files);
                 return Ok(frame);
             }
             if !c.inflight.contains(&key) {
@@ -963,7 +1201,9 @@ impl Inner {
             // could steal this waiting job. Its private read still validates before returning.
             if rayon::current_thread_index().is_some() {
                 drop(c);
-                let frame = read()?;
+                let (frame, files) = reads::captured(read);
+                reads::note_all(&files);
+                let frame = frame?;
                 crate::convert::validate_frame(&frame)?;
                 video_cache_bytes(&frame)?;
                 return Ok(frame);
@@ -974,12 +1214,14 @@ impl Inner {
         let epoch = c.epoch.clone();
         drop(c);
         let _guard = Inflight { inner: self, key: key.clone() };
-        let frame = read()?;
+        let (frame, files) = reads::captured(read);
+        reads::note_all(&files);
+        let frame = frame?;
         crate::convert::validate_frame(&frame)?;
         let bytes = video_cache_bytes(&frame)?;
         let mut c = lock(&self.cache);
         if Arc::ptr_eq(&epoch, &c.epoch) {
-            c.lru.store(key, CachedFrame::Video(frame.clone()), bytes, self.budget());
+            c.lru.store(key, CachedFrame::Video(frame.clone()), Arc::new(files), bytes, self.budget());
         }
         drop(c);
         Ok(frame)
@@ -1013,8 +1255,12 @@ impl FootageSource for MediaPool {
             if footage.missing || !footage.has_video || footage.kind != FootageKind::Video || gif_anim::is_animated(footage) {
                 return Ok(None);
             }
-            let loc = Inner::locate(footage, t, FloatCurve::Srgb);
+            let loc = Inner::locate(footage, t, FloatCurve::Srgb)?;
             let Some(mt) = loc.media_t else { return Ok(None) };
+            // Native plane upload cannot apply a non-pure display matrix.
+            if self.inner.opened(&loc.key.path)?.turn != Orientation::NoTransforms {
+                return Ok(None);
+            }
             let frame = self.inner.video_frame(&loc.key.path, mt)?;
             crate::convert::frame_to_yuv420(&frame, footage).map(|f| f.map(Arc::new))
         };
@@ -1050,6 +1296,14 @@ impl FootageSource for MediaPool {
     fn yuv420_half_size(&self) -> bool {
         true
     }
+
+    /// Every read of a file notes it (see [`crate::reads`]): a frame's image file or sequence
+    /// frame, a movie, a model and the files it names, an EXR's channels, a movie's audio. A
+    /// frame (or other entry) served from memory notes the files it was made of, as they were
+    /// when read, without reading them again. A missing sequence frame (colour bars) reads none.
+    fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
+        reads::recording(reads, f)
+    }
     fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
         self.frame_sized(item, footage, t, None, FloatCurve::Srgb)
     }
@@ -1059,9 +1313,12 @@ impl FootageSource for MediaPool {
     fn frame_with(&self, item: ItemId, footage: &Footage, t: Tick, size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Image>> {
         self.frame_sized(item, footage, t, size, float)
     }
+    fn frame8(&self, _item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Frame8>> {
+        self.frame8_of(footage, t, float)
+    }
 
     fn problem(&self, footage: &Footage) -> Option<String> {
-        if footage.missing || footage.kind != FootageKind::Video {
+        if footage.missing || (footage.kind != FootageKind::Video && !effectcraft_render::is_vector_footage(footage)) {
             return None;
         }
         lock(&self.inner.problems).get(footage.path.as_str()).cloned()
@@ -1090,18 +1347,50 @@ impl FootageSource for MediaPool {
             return None;
         }
         let bytes = self.inner.read(&footage.path).ok()?;
-        crate::layered::rasterize_vector(&footage.path, &bytes, footage.layer.as_ref(), footage.page, scale).map(Arc::new)
+        let path: Arc<str> = footage.path.as_str().into();
+        match crate::layered::rasterize_vector(&footage.path, &bytes, footage, scale)? {
+            Ok(img) => {
+                lock(&self.inner.problems).remove(&path);
+                Some(Arc::new(img))
+            }
+            // Refused by a render budget (a layer scaled too far): no frame, with the reason
+            // reported through `problem` rather than showing a partial image as complete.
+            Err(e) => {
+                self.inner.note_problem(&path, "", &e);
+                None
+            }
+        }
+    }
+
+    fn set_aux_footage(&self, paths: &[String]) {
+        let given: HashSet<String> = paths.iter().cloned().collect();
+        let mut wanted = lock(&self.inner.aux_footage);
+        if given != wanted.given || !wanted.learned.is_empty() {
+            crate::exr_channels::release_held();
+        }
+        wanted.given = given;
+        wanted.learned.clear();
     }
 
     fn aux(&self, _item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<effectcraft_raster::AuxChannels>> {
         if footage.missing || !footage.has_video {
             return None;
         }
-        let loc = Inner::locate(footage, t, FloatCurve::Srgb);
+        let loc = Inner::locate(footage, t, FloatCurve::Srgb).ok()?;
         if loc.media_t.is_some() || !loc.key.path.to_ascii_lowercase().ends_with(".exr") {
             return None;
         }
         let path = loc.key.path.clone();
+        {
+            let mut wanted = lock(&self.inner.aux_footage);
+            if !wanted.contains(&footage.path) {
+                // (a bound: names of footage items, cleared otherwise only by a new set)
+                if wanted.learned.len() >= 4096 {
+                    wanted.learned.clear();
+                }
+                wanted.learned.insert(footage.path.clone());
+            }
+        }
         crate::exr_channels::cached(&path, || self.inner.read(&path).ok())
     }
 
@@ -1115,8 +1404,8 @@ impl FootageSource for MediaPool {
 
 /// `frames` stereo sample frames (interleaved) of `src` from sample `s0` at `rate` Hz, which
 /// FilmCraft serves as decoded when it is the source's own rate. Mono is duplicated to both
-/// channels, multichannel sources are downmixed ([`crate::downmix`]); silence before the start. An error where decoding fails.
-fn read_stereo(src: &SharedSource, s0: i64, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
+/// channels, multichannel sources (channels in `order`) are downmixed ([`crate::downmix`]); silence before the start. An error where decoding fails.
+fn read_stereo(src: &SharedSource, order: &Order, s0: i64, frames: usize, rate: u32) -> std::result::Result<Vec<f32>, String> {
     let mut out = vec![0.0; frames * 2];
     let skip = usize::try_from(s0.saturating_neg()).unwrap_or(0);
     if skip >= frames {
@@ -1124,9 +1413,7 @@ fn read_stereo(src: &SharedSource, s0: i64, frames: usize, rate: u32) -> std::re
     }
     let buf = src.audio(s0.max(0), frames - skip, rate).map_err(|e| e.to_string())?;
     let Some(dst) = skip.checked_mul(2).and_then(|i| out.get_mut(i..)) else { return Ok(out) };
-    // The pinned FilmCraft source API normalises decoded AAC to WAVE/SMPTE channel
-    // order as well. Applying AAC bitstream order here would remap it a second time.
-    crate::downmix::downmix_into(&buf.channels, false, dst);
+    crate::downmix::downmix_into(&buf.channels, order, dst);
     Ok(out)
 }
 
@@ -1154,6 +1441,19 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn oversized_missing_frame_placeholder_returns_an_error() {
+        assert!(colour_bars(16_384, 16_384).is_err());
+        assert_eq!(colour_bars(16, 9).unwrap().data.len(), 144);
+    }
+
+    #[test]
+    fn bad_footage_rates_report_an_error_before_decoding() {
+        let pool = MediaPool::new();
+        let footage = Footage { kind: FootageKind::Video, has_video: true, frame_rate: FrameRate { num: 120, den: 0 }, ..Default::default() };
+        assert!(pool.frame_at(&footage, Tick::ZERO).unwrap_err().to_string().contains("invalid footage frame rate"));
+    }
+
     fn raw_key(frame: i64) -> Key {
         Key {
             path: "raw-test.mp4".into(),
@@ -1163,6 +1463,7 @@ mod tests {
             size: (0, 0),
             native: true,
             nominal: (0, 0),
+            q8: false,
         }
     }
 
@@ -1188,7 +1489,7 @@ mod tests {
         // A real decode opens display metadata before it fills the raw cache. Seed that
         // state too: CPU conversion needs its orientation, but must not reopen or decode.
         pool.add_bytes("raw-test.mp4", crate::reader::tests::movie().into());
-        pool.inner.source(&Arc::from("raw-test.mp4")).unwrap();
+        pool.inner.opened(&Arc::from("raw-test.mp4")).unwrap();
         let opened = pool.stats().opened;
         let calls = AtomicU64::new(0);
         for i in [0, 2, 4, 2, 0, 4] {
@@ -1278,7 +1579,7 @@ mod tests {
     #[test]
     fn cache_clock_rollover_never_panics_or_aliases_eviction_stamps() {
         let mut lru = Lru { clock: u64::MAX, ..Default::default() };
-        lru.store(raw_key(0), CachedFrame::Video(raw_frame(126)), 76, 1024);
+        lru.store(raw_key(0), CachedFrame::Video(raw_frame(126)), Arc::default(), 76, 1024);
         assert_eq!(lru.clock, 1);
         lru.clock = u64::MAX;
         assert!(lru.video(&raw_key(0)).is_none());
@@ -1364,6 +1665,25 @@ mod tests {
         footage.missing = true;
         assert!(pool.frame_checked(ItemId(1), &footage, Tick::ZERO).unwrap().is_none());
         assert!(pool.frame_at_size_checked(ItemId(1), &footage, Tick::ZERO, 1, 1).unwrap().is_none());
+    }
+
+    /// #2042: a read queued before its file was forgotten (as a read-ahead of a closed project's
+    /// movie is, by the read of the frame before) decodes nothing and keeps nothing; a read asked
+    /// after the forget decodes and keeps its frame. (A still stands in for the movie.)
+    #[test]
+    fn reads_queued_before_a_forget_keep_nothing() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let pool = MediaPool::new();
+        pool.add_bytes("/a.png", png.into_inner().into());
+        let f = Footage { path: "/a.png".into(), kind: FootageKind::Still, width: 2, height: 2, has_video: true, ..Default::default() };
+        let queued = lock(&pool.inner.cache).epoch.clone();
+        pool.forget("/a.png");
+        let read = Inner::frame_px(&pool.inner, &f, Tick::ZERO, false, None, FloatCurve::Srgb, false, Some(queued));
+        assert!(matches!(read, Err(MediaError::Cancelled)), "{:?}", read.err());
+        assert_eq!(pool.stats().frames, 0, "the forgotten file's frame came back");
+        pool.frame_at(&f, Tick::ZERO).unwrap();
+        assert_eq!(pool.stats().frames, 1);
     }
 
     /// Conforming a long file's audio reads every chunk at its own time: the sample index times
@@ -1508,21 +1828,52 @@ mod tests {
     #[test]
     fn lru_respects_budget_and_recycles() {
         let mut c = Lru::default();
-        let img = || Arc::new(Image::new(16, 16)); // 4 KiB + overhead
-        let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), native: false, nominal: (0, 0) };
+        let img = || Pixels::F32(Arc::new(Image::new(16, 16))); // 4 KiB + overhead
+        let k = |i| Key { path: "a".into(), frame: i, interp: 0, matte: [0; 3], size: (0, 0), native: false, nominal: (0, 0), q8: false };
         let budget = 3 * (4096 + 64);
         for i in 0..10 {
-            c.insert(k(i), img(), budget);
+            c.insert(k(i), img(), Arc::default(), budget);
         }
         assert_eq!(c.map.len(), 3);
         assert!(c.get(&k(9)).is_some() && c.get(&k(6)).is_none());
         // touching 7 makes 8 the oldest
         c.get(&k(7));
-        c.insert(k(10), img(), budget);
+        c.insert(k(10), img(), Arc::default(), budget);
         assert!(c.get(&k(7)).is_some() && c.get(&k(8)).is_none());
         assert_eq!(c.spare.len(), MAX_SPARE);
         assert_eq!(c.take_spare(256).len(), 256);
         assert!(c.take_spare(17).is_empty());
+    }
+
+    /// A frame kept as 8-bit levels is its own entry beside the float one, counted at 4 bytes
+    /// a pixel.
+    #[test]
+    fn lru_keeps_8_bit_frames_apart_at_a_quarter_of_the_bytes() {
+        let mut c = Lru::default();
+        let k = |q8| Key { path: "a".into(), frame: 0, interp: 0, matte: [0; 3], size: (0, 0), native: false, nominal: (0, 0), q8 };
+        c.insert(k(false), Pixels::F32(Arc::new(Image::new(16, 16))), Arc::default(), usize::MAX);
+        c.insert(k(true), Pixels::Q8(Arc::new(Frame8 { width: 16, height: 16, rgba: vec![0; 16 * 16 * 4] })), Arc::default(), usize::MAX);
+        assert!(matches!(c.get(&k(false)), Some((Pixels::F32(_), _))) && matches!(c.get(&k(true)), Some((Pixels::Q8(_), _))));
+        assert_eq!(c.bytes, (16 * 16 * 16 + 64) + (16 * 16 * 4 + 64));
+    }
+
+    #[test]
+    fn raw_and_converted_hits_retain_the_original_file_stamp() {
+        let mut c = Lru::default();
+        let mut files = ReadFiles::default();
+        let stamp = FileStamp::Native { len: 17, modified: Some(9) };
+        files.add(ReadFile::new("raw-test.mp4", stamp));
+        let files = Arc::new(files);
+        let raw = raw_key(3);
+        let frame = raw_frame(64);
+        c.store(raw.clone(), CachedFrame::Video(frame.clone()), files.clone(), video_cache_bytes(&frame).unwrap(), usize::MAX);
+        let decoded = Key { native: false, ..raw.clone() };
+        c.insert(decoded.clone(), Pixels::F32(Arc::new(Image::new(4, 2))), files, usize::MAX);
+        let (hit, raw_files) = c.video(&raw).unwrap();
+        let (_, converted_files) = c.get(&decoded).unwrap();
+        assert!(Arc::ptr_eq(&frame, &hit), "a raw cache hit retains the decoder allocation");
+        assert!(Arc::ptr_eq(&raw_files, &converted_files));
+        assert_eq!(raw_files.get("raw-test.mp4"), Some(stamp));
     }
 
     /// #482: an OpenEXR file with HTJ2K compression (which the decoder lacks) says so on import
@@ -1605,8 +1956,8 @@ mod tests {
         assert_eq!(px(&f, FloatCurve::Gamma24), g24);
     }
 
-    /// A model's material library is read beside it; one named by a path to another computer
-    /// is not read.
+    /// A model's material library is read beside it; one named by a path to another computer is
+    /// looked up under its own file name beside the model, never fetched from that machine (#1274).
     #[test]
     fn model_files_on_other_computers_are_not_read() {
         let dir = std::env::temp_dir().join(format!("ec-model-files-{}", std::process::id()));
@@ -1620,11 +1971,13 @@ mod tests {
             model.materials.iter().any(|m| m.base_color[..3] == [1.0, 0.0, 0.0])
         };
         assert!(red("beside.obj", "red.mtl"));
-        assert!(!red("unc.obj", r"\\192.0.2.1\share\red.mtl"));
-        assert!(!red("url.obj", "file://192.0.2.1/s/red.mtl"));
+        // 192.0.2.1 is a test-net address nothing here can reach, so these passes prove the
+        // material library came from beside the model, not from another computer.
+        assert!(red("unc.obj", r"\\192.0.2.1\share\red.mtl"));
+        assert!(red("url.obj", "file://192.0.2.1/s/red.mtl"));
         // Linux reads `//dir/red.mtl` as the local file.
         #[cfg(unix)]
-        assert!(!red("slashes.obj", &format!("/{}", dir.join("red.mtl").display())));
+        assert!(red("slashes.obj", &format!("/{}", dir.join("red.mtl").display())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

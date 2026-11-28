@@ -52,6 +52,21 @@ impl Flow {
     }
 }
 
+/// The `Plane::luma` of `a` and `b` packed into one image (`a` in the red channel, `b` in the
+/// green; the rest zero). A device block matcher takes this as its input rather than computing
+/// the luma itself: the weighted sum is not reproducible on a device, which may contract
+/// `a·b + c` into a fused multiply-add, and the search's near-tie choices would then differ.
+pub fn luma_pair(a: &Image, b: &Image) -> Image {
+    let luma = |p: &[f32; 4]| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] + 0.25 * p[3];
+    let mut out = Image::new(a.width, a.height);
+    out.data.par_iter_mut().enumerate().for_each(|(i, q)| {
+        let la = a.data.get(i).map(luma).unwrap_or(0.0);
+        let lb = b.data.get(i).map(luma).unwrap_or(0.0);
+        *q = [la, lb, 0.0, 0.0];
+    });
+    out
+}
+
 /// A single-channel plane.
 struct Plane {
     w: usize,
@@ -99,11 +114,50 @@ pub fn block_flow(a: &Image, b: &Image, block: u32, radius: i32) -> Flow {
     block_flow_window(a, b, block, block, radius)
 }
 
+/// Largest coarse search radius honoured (the effects use at most 64).
+const MAX_RADIUS: i32 = 1024;
+/// Upper bound on the pixel comparisons of one motion search (about 4·10¹²: minutes of work on
+/// many cores). A finer vector grid than this allows is made coarser, by doubling the tile.
+const MAX_SEARCH_WORK: f64 = 4.4e12;
+
+/// The pixel comparisons [`block_flow_window`] makes for tiles of `bs`: every tile, at every
+/// pyramid level, tries its candidate vectors with a `window`-sized block, then refines.
+/// The pyramid depth follows the requested tile `fine`, not the coarsened one, so a coarser vector
+/// grid keeps the full search range.
+fn search_work(w: usize, h: usize, bs: usize, fine: usize, win: i64, radius: i64) -> f64 {
+    let tiles = (w.div_ceil(bs).max(1) as f64) * (h.div_ceil(bs).max(1) as f64);
+    let reach = fine.max(win as usize).saturating_mul(2);
+    let (mut lw, mut lh, mut top) = (w, h, 0u32);
+    while top < 3 && lw / 2 >= reach && lh / 2 >= reach {
+        (lw, lh, top) = (lw / 2, lh / 2, top + 1);
+    }
+    let mut per_tile = 5.0 * (win * win) as f64;
+    for level in 0..=top {
+        let lbs = (win >> level).max(4) as f64;
+        let (seeds, r) = if level == top { (1.0, radius as f64) } else { (6.0, 1.0) };
+        per_tile += seeds * (2.0 * r + 1.0).powi(2) * lbs * lbs;
+    }
+    tiles * per_tile
+}
+
+/// The tile size and radius to search with: `tile`, doubled (while it still fits the frame) and
+/// then, if that is not enough, the radius halved, until the search is within [`MAX_SEARCH_WORK`].
+fn planned(w: usize, h: usize, tile: usize, win: i64, radius: i64) -> (usize, i64) {
+    let (mut bs, mut r) = (tile, radius);
+    while bs <= w.min(h) / 2 && search_work(w, h, bs, tile, win, r) > MAX_SEARCH_WORK {
+        bs *= 2;
+    }
+    while r > 1 && search_work(w, h, bs, tile, win, r) > MAX_SEARCH_WORK {
+        r /= 2;
+    }
+    (bs, r)
+}
+
 /// [`block_flow`] with separate vector spacing and matching window: one vector per
 /// `tile × tile` tile, each matched with the `window × window` block centred on its tile
 /// (Timewarp's Vector Detail and Block Size).
 pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i32) -> Flow {
-    block_flow_window_with_fit(a, b, tile, window, radius, |em, e0, ep| subpixel_fit(em, e0, ep).unwrap_or(0.0))
+    block_flow_window_with_fit(a, b, tile, window, radius, true, |em, e0, ep| subpixel_fit(em, e0, ep).unwrap_or(0.0))
 }
 
 /// Checked shape/controls and subpixel arithmetic, sharing the legacy matcher.
@@ -129,7 +183,7 @@ pub fn block_flow_window_checked(a: &Image, b: &Image, tile: u32, window: u32, r
         return Err("motion matching requires tile 2..=16384, window 4..=16384 and radius 0..=64".into());
     }
     let invalid = AtomicBool::new(false);
-    let flow = block_flow_window_with_fit(a, b, tile, window, radius, |em, e0, ep| match subpixel_fit(em, e0, ep) {
+    let flow = block_flow_window_with_fit(a, b, tile, window, radius, false, |em, e0, ep| match subpixel_fit(em, e0, ep) {
         Ok(value) => value,
         Err(_) => {
             // Record before the median can hide an invalid vector among valid neighbours.
@@ -168,12 +222,26 @@ fn subpixel_fit(em: f32, e0: f32, ep: f32) -> Result<f32, &'static str> {
     }
 }
 
-fn block_flow_window_with_fit(a: &Image, b: &Image, tile: u32, window: u32, radius: i32, fit: impl Fn(f32, f32, f32) -> f32 + Sync) -> Flow {
-    let bs = tile.max(2) as usize;
-    let win = window.max(4) as i64;
+fn block_flow_window_with_fit(a: &Image, b: &Image, tile: u32, window: u32, radius: i32, adapt_grid: bool, fit: impl Fn(f32, f32, f32) -> f32 + Sync) -> Flow {
+    let fine = tile.max(2) as usize;
+    // Checked callers already budget the exact grid; never silently lower their quality.
+    // Legacy callers can adapt an unusually expensive grid before allocating or starting search.
+    let (win, bs, radius) = if adapt_grid {
+        let win = i64::from(window.clamp(4, 512));
+        let (bs, radius) = planned(a.width as usize, a.height as usize, fine, win, i64::from(radius.min(MAX_RADIUS)));
+        (win, bs, radius)
+    } else {
+        (i64::from(window), fine, i64::from(radius))
+    };
+    let coarse = bs != fine;
     // Window origin relative to the tile origin.
     let wo = bs as i64 / 2 - win / 2;
     let (w, h) = (a.width as usize, a.height as usize);
+    // A coarsened grid's last (partial) tiles keep their window inside the frame.
+    let origin = |c: i64, dim: usize| {
+        let o = c * bs as i64 + wo;
+        if coarse { o.clamp(0, (dim as i64 - win).max(0)) } else { o }
+    };
     let cols = w.div_ceil(bs).max(1);
     let rows = h.div_ceil(bs).max(1);
     let mut flow = Flow { width: a.width, height: a.height, block: bs as u32, cols, rows, v: vec![[0.0; 2]; cols * rows] };
@@ -183,7 +251,8 @@ fn block_flow_window_with_fit(a: &Image, b: &Image, tile: u32, window: u32, radi
     // Pyramids (level 0 = full resolution); stop while blocks still fit.
     let mut pa = vec![Plane::luma(a)];
     let mut pb = vec![Plane::luma(b)];
-    while pa.len() < 4 && pa.last().is_some_and(|p| p.w / 2 >= (bs as i64).max(win) as usize * 2 && p.h / 2 >= (bs as i64).max(win) as usize * 2) {
+    while pa.len() < 4 && pa.last().is_some_and(|p| p.w / 2 >= fine.max(win as usize).saturating_mul(2) && p.h / 2 >= fine.max(win as usize).saturating_mul(2))
+    {
         let (na, nb) = (pa.last().map(Plane::half), pb.last().map(Plane::half));
         pa.extend(na);
         pb.extend(nb);
@@ -196,14 +265,14 @@ fn block_flow_window_with_fit(a: &Image, b: &Image, tile: u32, window: u32, radi
         let k = 1i64 << level;
         // The block covers the tile's footprint at this level (at least 4 pixels).
         let lbs = (win / k).max(4);
-        let r = if level == top { radius as i64 } else { 1 };
+        let r = if level == top { radius } else { 1 };
         let prev = cur.clone();
         cur = (0..cols * rows)
             .into_par_iter()
             .map(|i| {
                 let (c, rr) = ((i % cols) as i64, (i / cols) as i64);
-                let bx = (c * bs as i64 + wo) / k;
-                let by = (rr * bs as i64 + wo) / k;
+                let bx = origin(c, w) / k;
+                let by = origin(rr, h) / k;
                 // Candidates: this tile's and its neighbours' vectors from the coarser level.
                 let mut seeds: Vec<[i64; 2]> = vec![[0, 0]];
                 if level != top {
@@ -236,12 +305,11 @@ fn block_flow_window_with_fit(a: &Image, b: &Image, tile: u32, window: u32, radi
     }
     // Sub-pixel refinement (parabola through the SAD of the neighbours) at full resolution.
     let (la, lb) = (&pa[0], &pb[0]);
-    let bsi = bs as i64;
     let wsi = win;
     let fine: Vec<[f32; 2]> = (0..cols * rows)
         .into_par_iter()
         .map(|i| {
-            let (bx, by) = ((i % cols) as i64 * bsi + wo, (i / cols) as i64 * bsi + wo);
+            let (bx, by) = (origin((i % cols) as i64, w), origin((i / cols) as i64, h));
             let d = cur[i];
             let e0 = sad(la, lb, bx, by, wsi, d[0], d[1]);
             let sx = fit(sad(la, lb, bx, by, wsi, d[0] - 1, d[1]), e0, sad(la, lb, bx, by, wsi, d[0] + 1, d[1]));
@@ -414,6 +482,26 @@ mod tests {
             }
         }
         s / n as f32
+    }
+
+    #[test]
+    fn a_fine_vector_grid_with_a_huge_window_is_made_coarser() {
+        // 8K frame, a vector per 2 px, a 512-px window and a 1024-px search: far past the budget.
+        let (t, r) = super::planned(7680, 4320, 2, 512, 1024);
+        assert!(t > 2 && t <= 4320 && super::search_work(7680, 4320, t, 2, 512, r) <= super::MAX_SEARCH_WORK, "{t} {r}");
+        // The tile stays inside the frame, and the pyramid (search range) follows the requested tile.
+        let (t, _) = super::planned(7680, 4320, 2, 512, 710);
+        assert!(t <= 4320);
+        // Pixel Motion Blur's finest grid with its largest search keeps its grid on a 1080p frame.
+        assert_eq!(super::planned(1920, 1080, 2, 16, 64), (2, 64));
+        assert_eq!(super::planned(1920, 1080, 8, 64, 4), (8, 4));
+    }
+
+    #[test]
+    fn a_huge_matching_window_is_held_to_the_cap() {
+        let (a, b) = (texture(520, 520, 0.0), texture(520, 520, 2.0));
+        let capped = block_flow_window(&a, &b, 260, 512, 2);
+        assert_eq!(block_flow_window(&a, &b, 260, u32::MAX, 2).v, capped.v);
     }
 
     #[test]

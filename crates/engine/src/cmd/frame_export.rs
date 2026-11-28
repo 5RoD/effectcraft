@@ -9,6 +9,8 @@
 //!   premultiplied): the composite as `R`, `G`, `B`, `A` plus one `<layer name>.R/G/B/A` channel
 //!   set per layer (the layer-prefixed channel convention multi-layer EXR readers use).
 
+use std::collections::{HashMap, HashSet};
+
 use effectcraft_color::BlendMode;
 use effectcraft_project::{ItemId, LayerId, Project};
 use effectcraft_raster::Image;
@@ -27,24 +29,32 @@ struct Isolated {
     image: Image,
 }
 
-fn render_with(s: &Session, project: &Project, comp: ItemId, t: Tick, scale: f64) -> Result<Image> {
+/// `skip_hdr_step`: no HDR step, for a float output (ProEXR; [`RenderOpts::skip_hdr_step`]).
+fn render_with(s: &Session, project: &Project, comp: ItemId, t: Tick, scale: f64, skip_hdr_step: bool) -> Result<Image> {
     let opts = RenderOpts {
         scale,
         backend: Backend::Auto,
         nested_switches: s.prefs.general.switches_affect_nested_comps,
         draft_shadows: s.prefs.three_d.realtime_shadows,
+        skip_hdr_step,
         ..Default::default()
     };
     let mut r = Renderer::new(project, s.footage.as_ref(), opts);
     r.expr = s.expr.as_deref();
     r.accel = s.accel.as_deref();
-    r.comp_frame_checked(comp, t).map_err(|error| EngineError::Other(error.to_string()))
+    let img = r.comp_frame_checked(comp, t).map_err(|error| EngineError::Other(error.to_string()))?;
+    let [w, h] = effectcraft_render::raster_bounds::solid(img.width, img.height, 1.0).map_err(EngineError::Other)?;
+    if (w as usize).checked_mul(h as usize) != Some(img.data.len()) {
+        return Err(EngineError::Other("layered frame has inconsistent pixel dimensions".into()));
+    }
+    Ok(img)
 }
 
-/// The comp frame and each visible layer rendered alone (top layer first).
-fn isolate(s: &Session, cid: ItemId, t: Tick, scale: f64) -> Result<(Image, Vec<Isolated>)> {
+/// The comp frame and each visible layer rendered alone (top layer first). `skip_hdr_step`: as
+/// [`render_with`].
+fn isolate(s: &Session, cid: ItemId, t: Tick, scale: f64, skip_hdr_step: bool, mut consume: impl FnMut(Isolated) -> Result<()>) -> Result<Image> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let full = render_with(s, &s.project, cid, t, scale)?;
+    let full = render_with(s, &s.project, cid, t, scale, skip_hdr_step)?;
     let any_solo = comp.layers.iter().any(|l| l.switches.solo && l.has_video());
     let ids: Vec<LayerId> = comp
         .layers
@@ -52,7 +62,6 @@ fn isolate(s: &Session, cid: ItemId, t: Tick, scale: f64) -> Result<(Image, Vec<
         .filter(|l| l.has_video() && l.is_active_at(t) && !l.switches.adjustment && !l.switches.guide && !l.environment && (!any_solo || l.switches.solo))
         .map(|l| l.id)
         .collect();
-    let mut out = vec![];
     for id in ids {
         let mut p: Project = (*s.project).clone();
         let Some(c) = p.comp_mut(cid) else { continue };
@@ -72,10 +81,24 @@ fn isolate(s: &Session, cid: ItemId, t: Tick, scale: f64) -> Result<(Image, Vec<
             }
         }
         let Some((name, blend, opacity)) = info else { continue };
-        let image = render_with(s, &p, cid, t, scale)?;
-        out.push(Isolated { name, blend, opacity, image });
+        let image = render_with(s, &p, cid, t, scale, skip_hdr_step)?;
+        consume(Isolated { name, blend, opacity, image })?;
     }
-    Ok((full, out))
+    Ok(full)
+}
+
+/// Bound retained float data before allocating more layer planes. A few very large layers
+/// can otherwise allocate several gigabytes after an individually valid frame render.
+const MAX_LAYERED_FLOAT_BYTES: usize = 1 << 30;
+
+fn charge_pixels(retained: &mut usize, pixels: usize) -> Result<()> {
+    let bytes = pixels
+        .checked_mul(std::mem::size_of::<[f32; 4]>())
+        .and_then(|bytes| retained.checked_add(bytes))
+        .filter(|bytes| *bytes <= MAX_LAYERED_FLOAT_BYTES)
+        .ok_or_else(|| EngineError::Other("layered frame exceeds the 1 GiB float buffer budget; reduce the export scale or visible layers".into()))?;
+    *retained = bytes;
+    Ok(())
 }
 
 fn straight(p: [f32; 4]) -> [f32; 4] {
@@ -111,14 +134,16 @@ fn alpha_bounds(img: &Image) -> Option<(u32, u32, u32, u32)> {
 pub fn layered_psd(s: &Session, cid: ItemId, t: Tick, scale: f64) -> Result<(Vec<u8>, usize, u32, u32)> {
     use effectcraft_psd::Rect;
     use effectcraft_psd::write::{WDoc, WLayer, write};
-    let (full, layers) = isolate(s, cid, t, scale)?;
-    let mut doc = WDoc::new(full.width, full.height);
-    let n = layers.len();
-    // File order is bottom first.
-    for l in layers.into_iter().rev() {
+    let mut layers = Vec::new();
+    let mut retained = 0;
+    // Convert each isolated full raster immediately; only its visible rectangle is retained.
+    let full = isolate(s, cid, t, scale, false, |l| {
         let mut w = match alpha_bounds(&l.image) {
             Some((x0, y0, x1, y1)) => {
-                let mut px = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+                let count = (x1 - x0) as usize * (y1 - y0) as usize;
+                charge_pixels(&mut retained, count)?;
+                let mut px = Vec::new();
+                px.try_reserve_exact(count).map_err(|e| EngineError::Other(format!("cannot allocate PSD layer pixels: {e}")))?;
                 for y in y0..y1 {
                     for x in x0..x1 {
                         px.push(straight(l.image.data[(y * l.image.width + x) as usize]));
@@ -130,71 +155,97 @@ pub fn layered_psd(s: &Session, cid: ItemId, t: Tick, scale: f64) -> Result<(Vec
         };
         w.blend = psd_blend_key(l.blend);
         w.opacity = (l.opacity * 255.0).round() as u8;
-        doc.layers.push(w);
-    }
-    doc.composite = Some(full.data.iter().map(|p| straight(*p)).collect());
-    Ok((write(&doc), n, full.width, full.height))
-}
-
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        layers.push(w);
+        Ok(())
+    })?;
+    charge_pixels(&mut retained, full.data.len())?;
+    let mut doc = WDoc::new(full.width, full.height);
+    let n = layers.len();
+    layers.reverse(); // PSD file order is bottom first.
+    doc.layers = layers;
+    let mut composite = full;
+    composite.data.iter_mut().for_each(|p| *p = straight(*p));
+    let (w, h) = (composite.width, composite.height);
+    doc.composite = Some(composite.data);
+    Ok((write(&doc), n, w, h))
 }
 
 /// A unique EXR layer name (no dots: they separate the layer from the channel). Printable ASCII only:
 /// the `exr` crate panics on characters it cannot store in a channel name (#1702).
-fn exr_name(name: &str, used: &mut Vec<String>) -> String {
+/// `used` holds the names given so far, `next` the suffix each base's search resumes at: many
+/// layers of one name take a name each without retrying every suffix before theirs.
+fn exr_name(name: &str, used: &mut HashSet<String>, next: &mut HashMap<String, usize>) -> String {
     let base: String = name.chars().map(|c| if c == '.' || !(c == ' ' || c.is_ascii_graphic()) { '_' } else { c }).collect();
     let base = if base.trim().is_empty() { "Layer".to_string() } else { base };
-    let mut n = base.clone();
-    let mut k = 2;
-    while used.contains(&n) {
-        n = format!("{base} {k}");
-        k += 1;
+    if used.insert(base.clone()) {
+        return base;
     }
-    used.push(n.clone());
-    n
+    let k = next.entry(base.clone()).or_insert(2);
+    loop {
+        let n = format!("{base} {k}");
+        *k += 1;
+        if used.insert(n.clone()) {
+            return n;
+        }
+    }
 }
 
 /// The multi-layer EXR bytes of a frame and the channel names.
 pub fn layered_exr(s: &Session, cid: ItemId, t: Tick, scale: f64) -> Result<(Vec<u8>, Vec<String>, u32, u32)> {
     use exr::prelude::*;
-    let (full, layers) = isolate(s, cid, t, scale)?;
-    let (w, h) = (full.width as usize, full.height as usize);
-    let planes = |img: &effectcraft_raster::Image| -> [Vec<f32>; 4] {
+    // The composite and every layer without the HDR step, decoded with the output space's
+    // curve (linear light in the output space's primaries).
+    let pipe = effectcraft_render::color::Pipe::of(&s.project.settings);
+    let dec = pipe.output_linear();
+    let planes = |img: &effectcraft_raster::Image| -> crate::Result<[Vec<f32>; 4]> {
         let mut out: [Vec<f32>; 4] = Default::default();
+        for channel in &mut out {
+            channel.try_reserve_exact(img.data.len()).map_err(|e| EngineError::Other(format!("cannot allocate EXR channel: {e}")))?;
+        }
         for p in &img.data {
             let sp = straight(*p);
             let a = sp[3];
+            let lin = dec.apply([sp[0].max(0.0), sp[1].max(0.0), sp[2].max(0.0)]);
             for c in 0..3 {
-                out[c].push(srgb_to_linear(sp[c].max(0.0)) * a);
+                out[c].push(lin[c] * a);
             }
             out[3].push(a);
         }
-        out
+        Ok(out)
     };
     let mut channels = vec![];
     let mut names = vec![];
-    let mut push = |prefix: &str, img: &effectcraft_raster::Image| {
-        for (c, data) in ["R", "G", "B", "A"].iter().zip(planes(img)) {
+    let mut retained = 0;
+    let mut push = |prefix: &str, img: &effectcraft_raster::Image| -> crate::Result<()> {
+        charge_pixels(&mut retained, img.data.len())?;
+        for (c, data) in ["R", "G", "B", "A"].iter().zip(planes(img)?) {
             let n = if prefix.is_empty() { c.to_string() } else { format!("{prefix}.{c}") };
             names.push(n.clone());
             channels.push(AnyChannel::new(n.as_str(), FlatSamples::F32(data)));
         }
+        Ok(())
     };
-    push("", &full);
-    let mut used = vec![];
-    for l in &layers {
-        let n = exr_name(&l.name, &mut used);
-        push(&n, &l.image);
-    }
+    let (mut used, mut next) = (HashSet::new(), HashMap::new());
+    let full = isolate(s, cid, t, scale, true, |l| {
+        let n = exr_name(&l.name, &mut used, &mut next);
+        push(&n, &l.image)
+    })?;
+    push("", &full)?;
+    names.rotate_right(4); // Keep the returned composite channel names before the layer names.
+    let (w, h) = (full.width as usize, full.height as usize);
     let layer = Layer::new((w, h), LayerAttributes::default(), Encoding::SMALL_LOSSLESS, AnyChannels::sort(channels.into()));
     let mut buf = std::io::Cursor::new(Vec::new());
-    Image::from_layer(layer).write().to_buffered(&mut buf).map_err(|e| EngineError::Other(format!("EXR encoding failed: {e}")))?;
+    let mut image = Image::from_layer(layer);
+    // The primaries and white the values are in (the output space's), for Nuke, AE and Blender.
+    let [red, green, blue, white] = pipe.output_linear_space().exr_chromaticities().map(|[x, y]| Vec2(x, y));
+    image.attributes.chromaticities = Some(exr::meta::attribute::Chromaticities { red, green, blue, white });
+    image.write().to_buffered(&mut buf).map_err(|e| EngineError::Other(format!("EXR encoding failed: {e}")))?;
     Ok((buf.into_inner(), names, full.width, full.height))
 }
 
 fn frame_args(s: &Session, p: &Value, cmd: &str, ext: &str) -> Result<(String, ItemId, Tick, f64)> {
     let path = str_p(p, "path").ok_or_else(|| bad(cmd, format!("missing `path` (.{ext})")))?.to_string();
+    s.refuse_export(&path)?;
     let cid = comp_id(s, p)?;
     let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(s.time());
     let scale = f_p(p, "scale").unwrap_or(1.0).clamp(0.01, 4.0);
@@ -204,7 +255,7 @@ fn frame_args(s: &Session, p: &Value, cmd: &str, ext: &str) -> Result<(String, I
 fn save_psd(s: &mut Session, p: &Value) -> Result<Value> {
     let (path, cid, t, scale) = frame_args(s, p, "comp.saveFrameAsPsd", "psd")?;
     let (bytes, n, w, h) = layered_psd(s, cid, t, scale)?;
-    s.services.write_file(&path, &bytes).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+    s.write_output(&path, &bytes)?;
     s.toast(format!("Saved {n} layers to {path}"));
     Ok(json!({"path": path, "layers": n, "width": w, "height": h, "time": t.seconds()}))
 }
@@ -212,7 +263,7 @@ fn save_psd(s: &mut Session, p: &Value) -> Result<Value> {
 fn save_exr(s: &mut Session, p: &Value) -> Result<Value> {
     let (path, cid, t, scale) = frame_args(s, p, "comp.saveFrameAsExr", "exr")?;
     let (bytes, channels, w, h) = layered_exr(s, cid, t, scale)?;
-    s.services.write_file(&path, &bytes).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+    s.write_output(&path, &bytes)?;
     s.toast(format!("Saved a multi-layer EXR to {path}"));
     Ok(json!({"path": path, "channels": channels, "width": w, "height": h, "time": t.seconds()}))
 }
@@ -238,4 +289,57 @@ pub fn specs() -> Vec<CommandSpec> {
             save_exr
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{MAX_LAYERED_FLOAT_BYTES, charge_pixels, exr_name};
+
+    #[test]
+    fn layered_float_budget_cannot_overflow_or_commit_a_failed_charge() {
+        let mut retained = MAX_LAYERED_FLOAT_BYTES - 16;
+        charge_pixels(&mut retained, 1).unwrap();
+        assert_eq!(retained, MAX_LAYERED_FLOAT_BYTES);
+        assert!(charge_pixels(&mut retained, 1).is_err());
+        assert!(charge_pixels(&mut retained, usize::MAX).is_err());
+        assert_eq!(retained, MAX_LAYERED_FLOAT_BYTES);
+    }
+
+    #[test]
+    fn failed_layered_frame_render_does_not_publish_over_existing_output() {
+        use crate::Session;
+        use effectcraft_project::{ItemId, LayerId};
+        use serde_json::json;
+
+        let mut session = Session::default();
+        let comp = ItemId(session.execute("comp.new", json!({"width": 64, "height": 36, "duration": 1})).unwrap()["comp"].as_u64().unwrap());
+        let layer = LayerId(session.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap());
+        session.execute("effect.apply", json!({"layers": [layer.0], "effect": "Native Bloom"})).unwrap();
+        let project = std::sync::Arc::make_mut(&mut session.project);
+        let radius = project.comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.prop_mut("effects/#1/radius").unwrap();
+        radius.value = effectcraft_keyframe::Value::Scalar(f64::MAX);
+        let dir = tempfile::tempdir().unwrap();
+        for (cmd, name) in [("comp.saveFrameAsPsd", "existing.psd"), ("comp.saveFrameAsExr", "existing.exr")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"prior export bytes").unwrap();
+            let status = session.execute(cmd, json!({"path":path})).unwrap_err().to_string();
+            assert!(status.contains("ec.stylize.bloom"), "{status}");
+            assert_eq!(std::fs::read(path).unwrap(), b"prior export bytes");
+        }
+    }
+
+    #[test]
+    fn many_layers_of_one_name_take_a_name_each_in_order() {
+        let (mut used, mut next) = (HashSet::new(), HashMap::new());
+        // `A 3` is taken by a layer of its own before the repeats reach it.
+        let names: Vec<String> = ["A", "A", "A 3", "A", "A.b"].iter().map(|n| exr_name(n, &mut used, &mut next)).collect();
+        assert_eq!(names, ["A", "A 2", "A 3", "A 4", "A_b"]);
+        // 20 000 layers of one name: each found without retrying the suffixes before it.
+        for _ in 0..20_000 {
+            exr_name("Same", &mut used, &mut next);
+        }
+        assert_eq!(next["Same"], 20_001);
+    }
 }

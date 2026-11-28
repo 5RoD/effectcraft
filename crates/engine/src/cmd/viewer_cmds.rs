@@ -159,11 +159,40 @@ fn take_snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let t = s.time_of(cid);
     let scale = f_p(p, "scale").unwrap_or(1.0).clamp(0.05, 1.0);
-    let img = s.render_checked(cid, t, RenderOpts { scale, guides: true, view: s.view_camera(cid).filter(|_| comp.has_3d()), ..Default::default() })?;
+    // 32 bpc: without the HDR step, so viewer exposure reaches the over-range values (the
+    // display pass applies the step, as for viewer frames).
+    let skip_hdr_step = s.project.settings.bit_depth.levels().is_none();
+    let opts = RenderOpts { scale, guides: true, view: s.view_camera(cid).filter(|_| comp.has_3d()), skip_hdr_step, ..Default::default() };
+    let img = s.render_checked(cid, t, opts)?;
     let (w, h) = (img.width, img.height);
-    s.snapshot = Some(Snapshot { comp: cid, time: t, scale, image: std::sync::Arc::new(img) });
+    let encoding = crate::viewer::FrameEncoding::of(&s.project.settings, skip_hdr_step);
+    s.snapshot = Some(Snapshot { comp: cid, time: t, scale, image: std::sync::Arc::new(img), encoding });
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
     Ok(json!({"width": w, "height": h, "time": t.seconds()}))
+}
+
+#[cfg(test)]
+mod snapshot_transactions {
+    use super::*;
+    use effectcraft_project::{BitDepth, ItemId, LayerId};
+
+    #[test]
+    fn failed_hdr_snapshot_preserves_the_completed_image() {
+        let mut s = Session::default();
+        let comp = ItemId(s.execute("comp.new", json!({"width": 64, "height": 36, "duration": 1})).unwrap()["comp"].as_u64().unwrap());
+        let layer = LayerId(s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap());
+        s.execute("effect.apply", json!({"layers": [layer.0], "effect": "Native Bloom"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.project).settings.bit_depth = BitDepth::Bpc32;
+        take_snapshot(&mut s, &json!({})).unwrap();
+        let prior = s.snapshot.as_ref().unwrap().image.clone();
+        let project = std::sync::Arc::make_mut(&mut s.project);
+        let radius = project.comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.prop_mut("effects/#1/radius").unwrap();
+        radius.value = effectcraft_keyframe::Value::Scalar(f64::MAX);
+        let events = s.events.len();
+        assert!(take_snapshot(&mut s, &json!({})).is_err());
+        assert!(std::sync::Arc::ptr_eq(&prior, &s.snapshot.as_ref().unwrap().image));
+        assert_eq!(s.events.len(), events);
+    }
 }
 
 fn has_snapshot(s: &Session) -> std::result::Result<(), String> {
@@ -277,10 +306,11 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
         path.vertices.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), v| ([lo[0].min(v[0]), lo[1].min(v[1])], [hi[0].max(v[0]), hi[1].max(v[1])]));
     let bounds = [lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1]];
     let name = str_p(p, "name").map(str::to_string);
+    let span = super::layer::new_layer_span(s, &comp);
     let (lid, group, path_uid) = s.edit("Pen Tool", None, |proj, st| {
         let lid = match target {
             Some(l) => l,
-            None => super::shape_tool::new_shape_layer(proj, st, &comp, cid, name.as_deref(), None)?,
+            None => super::shape_tool::new_shape_layer(proj, st, &comp, cid, name.as_deref(), None, span)?,
         };
         let mut next = proj.next_id;
         let mut ids = Ids(&mut next);
@@ -295,18 +325,23 @@ fn new_path(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_vertices = vec![VertexRef { layer: lid, mask: path_uid, index: n - 1 }];
         Ok((lid, group, path_uid))
     })?;
+    if target.is_none() {
+        super::layer::show_span(s, cid, span);
+    }
     Ok(json!({"layer": lid.0, "group": group, "path": path_uid}))
 }
 
-/// Snapshot image as straight 8-bit RGBA rows (for frontends / `--out`).
+/// Snapshot image as straight 8-bit RGBA rows (for frontends / `--out`), with the HDR step a
+/// 32 bpc snapshot was taken without.
 pub fn snapshot_rgba8(s: &Session) -> Option<(u32, u32, Vec<u8>)> {
     let snap = s.snapshot.as_ref()?;
     let img = &snap.image;
     let mut out = Vec::with_capacity(img.data.len() * 4);
     for p in &img.data {
         let a = p[3].clamp(0.0, 1.0);
-        let un = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
-        out.extend([un(p[0]), un(p[1]), un(p[2]), a].map(|v| (v * 255.0 + 0.5) as u8));
+        let un = |c: f32| if a > 0.0 { c / a } else { 0.0 };
+        let c = snap.encoding.finish([un(p[0]), un(p[1]), un(p[2])]).map(|v| v.clamp(0.0, 1.0));
+        out.extend([c[0], c[1], c[2], a].map(|v| (v * 255.0 + 0.5) as u8));
     }
     Some((img.width, img.height, out))
 }
