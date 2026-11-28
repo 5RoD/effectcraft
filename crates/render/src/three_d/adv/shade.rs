@@ -149,15 +149,20 @@ pub fn sample(t: &TexInfo, texels: &[[f32; 4]], u: f32, v: f32) -> [f32; 4] {
     }
     let x = u * w as f32 - 0.5;
     let y = v * h as f32 - 0.5;
+    if !x.is_finite() || !y.is_finite() {
+        return [0.0; 4];
+    }
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = (x - x0, y - y0);
     let (x0, y0) = (x0 as i64, y0 as i64);
     let get = |xi: i64, yi: i64| -> [f32; 4] {
         let xi = wrap(xi, w, t.wrap_u);
         let yi = wrap(yi, h, t.wrap_v);
-        texels.get(t.offset as usize + (yi * w + xi) as usize).copied().unwrap_or([0.0; 4])
+        let index = (yi as u64) * (w as u64) + xi as u64;
+        index.checked_add(u64::from(t.offset)).and_then(|i| usize::try_from(i).ok()).and_then(|i| texels.get(i)).copied().unwrap_or([0.0; 4])
     };
-    let (a, b, c, d) = (get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1));
+    let (x1, y1) = (x0.saturating_add(1), y0.saturating_add(1));
+    let (a, b, c, d) = (get(x0, y0), get(x1, y0), get(x0, y1), get(x1, y1));
     let mut o = [0.0; 4];
     for k in 0..4 {
         let top = a[k] + (b[k] - a[k]) * fx;
@@ -228,6 +233,44 @@ fn tap_hash(x: i32, y: i32) -> u32 {
     h
 }
 
+/// The jitter of tap (`i`, `j`), each axis in [−0.5, 0.5): [`tap_hash`] values at the four
+/// corners of the receiver's 1/8-texel lattice cell (`cx`, `cy`), blended bilinearly by the
+/// receiver's position in the cell (`wx`, `wy`). The jitter is continuous in the receiver's
+/// map position, so a position that differs between backends in its last bits moves the
+/// taps by an amount proportional to that difference and does not switch them to another
+/// cell's jitter.
+fn tap_jitter(cx: i32, cy: i32, wx: f32, wy: f32, i: i32, j: i32) -> (f32, f32) {
+    let corner = |dx: i32, dy: i32| -> (f32, f32) { jitter_at(cx.wrapping_add(dx), cy.wrapping_add(dy), i, j) };
+    let (c00, c10, c01, c11) = (corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1));
+    let ax = c00.0 + (c10.0 - c00.0) * wx;
+    let bx = c01.0 + (c11.0 - c01.0) * wx;
+    let ay = c00.1 + (c10.1 - c00.1) * wx;
+    let by = c01.1 + (c11.1 - c01.1) * wx;
+    (ax + (bx - ax) * wy, ay + (by - ay) * wy)
+}
+
+// One hash per tap on the raster paths; four corners only for world-coordinate callers.
+fn jitter_at(x: i32, y: i32, i: i32, j: i32) -> (f32, f32) {
+    let h = tap_hash(x.wrapping_add(i.wrapping_mul(7919)), y.wrapping_add(j.wrapping_mul(7919)));
+    (((h & 0xFFFF) as f32) * (1.0 / 65536.0) - 0.5, (((h >> 16) & 0xFFFF) as f32) * (1.0 / 65536.0) - 0.5)
+}
+
+#[derive(Clone, Copy)]
+enum Jitter {
+    Pixel(i32, i32),
+    Lattice(i32, i32, f32, f32),
+}
+
+impl Jitter {
+    #[inline]
+    fn tap(self, i: i32, j: i32) -> (f32, f32) {
+        match self {
+            Self::Pixel(x, y) => jitter_at(x, y, i, j),
+            Self::Lattice(cx, cy, wx, wy) => tap_jitter(cx, cy, wx, wy, i, j),
+        }
+    }
+}
+
 /// Upper bound of the PCF grid's taps per axis. The grid grows with the reach so taps
 /// stay about one texel apart for moderate penumbrae; the cap bounds the per-fragment
 /// cost of very wide ones (bilinear taps still overlap and the jitter dithers the rest).
@@ -243,8 +286,9 @@ const PLANE_SLOPE_MAX: f32 = 64.0;
 ///
 /// PCF over an N×N tap grid (5 ≤ N ≤ `PCF_MAX_TAPS`) spread over a reach derived
 /// from `radius` (the wanted penumbra in output pixels) divided by the receiver's
-/// texel footprint, each tap jittered by an integer hash of the receiver's
-/// sub-texel cell and the tap index, and each tap comparing against the four
+/// texel footprint, each tap jittered by [`tap_jitter`] (an integer hash of the
+/// receiver's sub-texel lattice and the tap index, blended across the receiver's
+/// lattice cell), and each tap comparing against the four
 /// nearest texel centres with bilinear weights. The jitter detaches the tap grid
 /// from the texel axes (axis-aligned binary taps are what stair-step a straight
 /// shadow edge), and keying it below texel size keeps the dither finer than an
@@ -261,7 +305,15 @@ pub fn shadow_factor(m: &ShadowMap, texels: &[f32], p: [f32; 3], ng: [f32; 3], n
 }
 
 fn shadow_factor_sample(m: &ShadowMap, texels: &[f32], p: [f32; 3], ng: [f32; 3], n_l: f32, pixel: Option<[i32; 2]>) -> f32 {
+    if m.size == 0 || m.size > 4096 || !m.focal.is_finite() || m.focal <= 0.0 {
+        return 1.0;
+    }
     let Some((u, v, z)) = shadow_coord(m, p) else { return 1.0 };
+    // Max reach is 256 texels. Points outside this halo can't touch any texel.
+    let reach = -257.0..=m.size as f32 + 257.0;
+    if !reach.contains(&u) || !reach.contains(&v) || !z.is_finite() {
+        return 1.0;
+    }
     let size = m.size as i64;
     // Slope-scaled bias at texel scale (world units are pixels), steeper for
     // grazing light: it absorbs depth-raster error and the gap between the shading
@@ -316,15 +368,19 @@ fn shadow_factor_sample(m: &ShadowMap, texels: &[f32], p: [f32; 3], ng: [f32; 3]
     let n = (reach.ceil() as i32 + 1).clamp(5, PCF_MAX_TAPS);
     let step = reach / (n - 1) as f32;
     let half = (n - 1) as f32 * 0.5;
-    // Raster pixel centres are exact on both backends. Receiver/light coordinates are
-    // interpolated differently and can straddle a hash-cell boundary by a few ulps.
-    let (cx, cy) = pixel.map(|[x, y]| (x, y)).unwrap_or_else(|| ((u * 8.0).floor() as i32, (v * 8.0).floor() as i32));
+    // Production raster fragments use exact integer pixel positions on both backends.
+    // Caller-independent shadow tools retain the continuous world-coordinate lattice.
+    let jitter = pixel.map_or_else(
+        || {
+            let (gu, gv) = (u * 8.0, v * 8.0);
+            Jitter::Lattice(gu.floor() as i32, gv.floor() as i32, gu - gu.floor(), gv - gv.floor())
+        },
+        |[x, y]| Jitter::Pixel(x, y),
+    );
     let mut lit = 0.0;
     for j in 0..n {
         for i in 0..n {
-            let h = tap_hash(cx.wrapping_add(i.wrapping_mul(7919)), cy.wrapping_add(j.wrapping_mul(7919)));
-            let jx = ((h & 0xFFFF) as f32) * (1.0 / 65536.0) - 0.5;
-            let jy = (((h >> 16) & 0xFFFF) as f32) * (1.0 / 65536.0) - 0.5;
+            let (jx, jy) = jitter.tap(i, j);
             let (su, sv) = (u + ((i as f32 - half) + jx) * step, v + ((j as f32 - half) + jy) * step);
             // Texel (x, y) holds the depth at its centre (x + 0.5, y + 0.5); each of the
             // four is compared against the receiver plane at that centre.
@@ -376,6 +432,27 @@ fn light_shadow_sample(s: &Scene, l: &Light, p: [f32; 3], ng: [f32; 3], n_l: f32
     let Some(m) = m else { return 1.0 };
     let f = shadow_factor_sample(m, &s.shadow_texels, p, ng, n_l, pixel);
     1.0 - l.shadow_darkness * (1.0 - f)
+}
+
+/// The visibility of the Environment light at `p` (1 = unshadowed), darkened by its Shadow
+/// Darkness — but only by the image's key fraction: the shadow map occludes the dominant
+/// (key) lobe, while the environment's fill keeps shining on the shadowed surface, so an
+/// Environment light's shadow stays partial the way After Effects renders an area-light
+/// shadow (a broad environment like the default studio shadows softly, a lone bright spot
+/// on black almost fully). A directionless image (or a non-casting light) has no map
+/// and shades unshadowed.
+pub fn env_shadow(s: &Scene, e: &EnvInfo, p: [f32; 3], ng: [f32; 3], n: [f32; 3]) -> f32 {
+    env_shadow_sample(s, e, p, ng, n, None)
+}
+
+fn env_shadow_sample(s: &Scene, e: &EnvInfo, p: [f32; 3], ng: [f32; 3], n: [f32; 3], pixel: Option<[i32; 2]>) -> f32 {
+    if e.shadow < 0 || e.sun == [0.0; 3] {
+        return 1.0;
+    }
+    let Some(m) = s.shadows.get(e.shadow as usize) else { return 1.0 };
+    let n_l = dot(n, e.sun).clamp(0.0, 1.0);
+    let f = shadow_factor_sample(m, &s.shadow_texels, p, ng, n_l, pixel);
+    1.0 - e.shadow_darkness * e.key * (1.0 - f)
 }
 
 /// Unit direction from `p` to light `l`, and the distance (infinite for a parallel light).
@@ -535,9 +612,11 @@ fn shade_sample(s: &Scene, f: &Frag, pixel: Option<[i32; 2]>) -> Option<[f32; 4]
         let (irr, spec) = env_light(s, e, n, r, rough);
         let f0 = [mix(0.04 * m.specular_k, rgb[0], metallic), mix(0.04 * m.specular_k, rgb[1], metallic), mix(0.04 * m.specular_k, rgb[2], metallic)];
         let (a, b) = env_brdf(n_v, rough);
+        // The Environment light's shadow darkens its own diffuse and specular.
+        let sh = if m.receives_shadows { env_shadow_sample(s, e, f.pos, ng, n, pixel) } else { 1.0 };
         for c in 0..3 {
             let fs = f0[c] * a + b;
-            out[c] += (irr[c] * rgb[c] * (1.0 - fs) * (1.0 - metallic) * m.diffuse_k + spec[c] * fs) * ao;
+            out[c] += (irr[c] * rgb[c] * (1.0 - fs) * (1.0 - metallic) * m.diffuse_k + spec[c] * fs) * ao * sh;
         }
     }
     let c = add(out, emissive);
@@ -562,6 +641,10 @@ fn shadow_only(s: &Scene, m: &Material, f: &Frag, alpha: f32, pixel: Option<[i32
             continue;
         }
         amount = amount.max(1.0 - light_shadow_sample(s, l, f.pos, n, n_l, pixel));
+    }
+    // The Environment light's shadow counts too (it reaches every surface: no falloff).
+    if let Some(e) = &s.env {
+        amount = amount.max(1.0 - env_shadow_sample(s, e, f.pos, n, n, pixel));
     }
     [0.0, 0.0, 0.0, alpha * amount]
 }

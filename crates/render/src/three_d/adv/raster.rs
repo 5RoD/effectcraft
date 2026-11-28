@@ -13,7 +13,7 @@ use std::collections::BinaryHeap;
 
 use rayon::prelude::*;
 
-use super::scene::{Scene, ShadowMap, Vertex};
+use super::scene::{EnvInfo, Scene, ShadowMap, Vertex};
 use super::shade::{Frag, sample, shade_at_pixel};
 
 /// A rendered target at raster size.
@@ -82,11 +82,17 @@ fn clip_poly(poly: Vec<([f32; 4], [f32; 3])>) -> Vec<([f32; 4], [f32; 3])> {
 }
 
 /// Set up the screen triangles of index range `range`.
-fn setup(s: &Scene, clip: &[[f32; 4]], range: std::ops::Range<usize>) -> Vec<STri> {
+fn triangle(s: &Scene, base: usize) -> Option<[usize; 3]> {
+    let [a, b, c]: [u32; 3] = s.indices.get(base..base.checked_add(3)?)?.try_into().ok()?;
+    let ids = [a as usize, b as usize, c as usize];
+    ids.iter().all(|&id| id < s.vertices.len()).then_some(ids)
+}
+
+fn setup(s: &Scene, clip: &[[f32; 4]], range: std::ops::Range<usize>) -> Result<Vec<STri>, String> {
     let (w, h) = (s.width as f64, s.height as f64);
     let mut out = vec![];
     for t in range.step_by(3) {
-        let ids = [s.indices[t] as usize, s.indices[t + 1] as usize, s.indices[t + 2] as usize];
+        let ids = triangle(s, t).ok_or("Advanced 3D triangle references a missing vertex")?;
         let mat = s.vertices[ids[0]].material as usize;
         if !s.materials.get(mat).is_some_and(|m| m.visible) {
             continue;
@@ -126,11 +132,14 @@ fn setup(s: &Scene, clip: &[[f32; 4]], range: std::ops::Range<usize>) -> Vec<STr
                 x1 = x1.max(v.0[0]);
                 y1 = y1.max(v.0[1]);
             }
+            // Clamped on both sides to the viewport before narrowing to i32, so a far-off
+            // coordinate cannot wrap into a huge pixel range (a viewport past i32::MAX is capped there).
+            let (w, h) = (i64::from(s.width.min(i32::MAX as u32)), i64::from(s.height.min(i32::MAX as u32)));
             let bbox = [
-                (x0.floor() as i64).max(0) as i32,
-                (y0.floor() as i64).max(0) as i32,
-                (x1.ceil() as i64).min(s.width as i64) as i32,
-                (y1.ceil() as i64).min(s.height as i64) as i32,
+                (x0.floor() as i64).clamp(0, w) as i32,
+                (y0.floor() as i64).clamp(0, h) as i32,
+                (x1.ceil() as i64).clamp(0, w) as i32,
+                (y1.ceil() as i64).clamp(0, h) as i32,
             ];
             if bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
                 continue;
@@ -146,7 +155,7 @@ fn setup(s: &Scene, clip: &[[f32; 4]], range: std::ops::Range<usize>) -> Vec<STr
             });
         }
     }
-    out
+    Ok(out)
 }
 
 /// Coverage of a pixel centre: (ndc z, perspective-correct weights over the screen corners).
@@ -212,12 +221,23 @@ fn frag(s: &Scene, t: &STri, l: [f32; 3]) -> Frag {
 
 const BAND: i32 = 16;
 
-/// Rasterise and shade the scene.
+/// Rasterise and shade the scene. A legacy caller gets a transparent placeholder when invalid;
+/// the compositor uses `try_render` to report the error without publishing partial pixels.
 pub fn render(s: &Scene) -> Target {
+    try_render(s).unwrap_or_else(|_| Target { width: 1, height: 1, color: vec![[0.0; 4]], depth: vec![f32::INFINITY] })
+}
+
+/// Checked CPU rasterisation, including the scene's raster and index layout.
+pub fn try_render(s: &Scene) -> Result<Target, String> {
+    crate::raster_bounds::solid(s.width, s.height, 1.0)?;
     let (w, h) = (s.width as usize, s.height as usize);
+    let opaque_count = s.opaque_count as usize;
+    if opaque_count > s.indices.len() || opaque_count % 3 != 0 || s.indices.len() % 3 != 0 {
+        return Err("Advanced 3D scene has an invalid triangle index layout".into());
+    }
     let clip: Vec<[f32; 4]> = s.vertices.iter().map(|v| mat_mul(&s.clip, v.pos)).collect();
-    let opaque = setup(s, &clip, 0..s.opaque_count as usize);
-    let trans = setup(s, &clip, s.opaque_count as usize..s.indices.len());
+    let opaque = setup(s, &clip, 0..opaque_count)?;
+    let trans = setup(s, &clip, opaque_count..s.indices.len())?;
     let bands = (h as i32 + BAND - 1) / BAND;
     let bin = |ts: &[STri]| -> Vec<Vec<u32>> {
         let mut b = vec![vec![]; bands.max(0) as usize];
@@ -232,94 +252,111 @@ pub fn render(s: &Scene) -> Target {
     let tb = bin(&trans);
     let view = s.view;
     let cam_z = |p: [f32; 3]| view[2][0] * p[0] + view[2][1] * p[1] + view[2][2] * p[2] + view[2][3];
-    let mut color = vec![[0.0f32; 4]; w * h];
-    let mut depth = vec![f32::INFINITY; w * h];
-    color.par_chunks_mut(w * BAND as usize).zip(depth.par_chunks_mut(w * BAND as usize)).enumerate().for_each(|(band, (crow, drow))| {
-        let y0 = band as i32 * BAND;
-        let rows = crow.len() / w;
-        // Visibility: (screen tri, ndc z, weights).
-        let mut vis: Vec<(u32, f32, [f32; 3])> = vec![(u32::MAX, 0.0, [0.0; 3]); rows * w];
-        for &ti in &ob[band] {
-            let t = &opaque[ti as usize];
-            for y in t.bbox[1].max(y0)..t.bbox[3].min(y0 + rows as i32) {
-                let r = (y - y0) as usize * w;
-                for x in t.bbox[0]..t.bbox[2] {
-                    if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5) {
-                        let v = &mut vis[r + x as usize];
-                        if z > v.1 && z <= 1.0 {
-                            *v = (ti, z, l);
-                        }
-                    }
-                }
+    let pixels = w.checked_mul(h).ok_or("Advanced 3D raster size overflow")?;
+    let mut color = filled(pixels, [0.0f32; 4])?;
+    let mut depth = filled(pixels, f32::INFINITY)?;
+    color.par_chunks_mut(w * BAND as usize).zip(depth.par_chunks_mut(w * BAND as usize)).enumerate().try_for_each_init(
+        Vec::new,
+        |vis, (band, (crow, drow))| -> Result<(), String> {
+            if ob[band].is_empty() && tb[band].is_empty() {
+                return Ok(());
             }
-        }
-        // A discarded opaque fragment (alpha test, back face) lets the next nearer-than-nothing
-        // surface through only on a second look; keep it simple: resolve again without it.
-        for i in 0..rows * w {
-            let (ti, _, l) = vis[i];
-            if ti == u32::MAX {
-                continue;
-            }
-            let t = &opaque[ti as usize];
-            let f = frag(s, t, l);
-            let pixel = [(i % w.max(1)) as i32, y0.saturating_add((i / w.max(1)) as i32)];
-            match shade_at_pixel(s, &f, pixel) {
-                Some(c) => {
-                    crow[i] = c;
-                    drow[i] = cam_z(f.pos);
-                }
-                None => {
-                    // Find the nearest surviving fragment under this pixel.
-                    let (x, y) = ((i % w) as f64 + 0.5, (y0 as usize + i / w) as f64 + 0.5);
-                    let mut best: Option<(f32, [f32; 4], f32)> = None;
-                    for &tj in &ob[band] {
-                        if tj == ti {
-                            continue;
-                        }
-                        let t2 = &opaque[tj as usize];
-                        if (x as i32) < t2.bbox[0] || (x as i32) >= t2.bbox[2] || (y as i32) < t2.bbox[1] || (y as i32) >= t2.bbox[3] {
-                            continue;
-                        }
-                        if let Some((z, l2)) = cover(t2, x, y)
-                            && best.is_none_or(|b| z > b.0)
-                        {
-                            let f2 = frag(s, t2, l2);
-                            if let Some(c) = shade_at_pixel(s, &f2, pixel) {
-                                best = Some((z, c, cam_z(f2.pos)));
+            let y0 = band as i32 * BAND;
+            let rows = crow.len() / w;
+            // Reuse the task's visibility buffer across bands rather than allocating for each row group.
+            vis.clear();
+            vis.try_reserve_exact(crow.len()).map_err(|e| format!("cannot allocate Advanced 3D visibility buffer: {e}"))?;
+            vis.resize(crow.len(), (u32::MAX, 0.0, [0.0; 3]));
+            for &ti in &ob[band] {
+                let t = &opaque[ti as usize];
+                for y in t.bbox[1].max(y0)..t.bbox[3].min(y0 + rows as i32) {
+                    let r = (y - y0) as usize * w;
+                    for x in t.bbox[0]..t.bbox[2] {
+                        if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5) {
+                            let v = &mut vis[r + x as usize];
+                            if z > v.1 && z <= 1.0 {
+                                *v = (ti, z, l);
                             }
                         }
                     }
-                    if let Some((z, c, d)) = best {
+                }
+            }
+            // A discarded opaque fragment (alpha test, back face) lets the next nearer-than-nothing
+            // surface through only on a second look; keep it simple: resolve again without it.
+            for i in 0..rows * w {
+                let (ti, _, l) = vis[i];
+                if ti == u32::MAX {
+                    continue;
+                }
+                let t = &opaque[ti as usize];
+                let f = frag(s, t, l);
+                let pixel = [(i % w.max(1)) as i32, y0.saturating_add((i / w.max(1)) as i32)];
+                match shade_at_pixel(s, &f, pixel) {
+                    Some(c) => {
                         crow[i] = c;
-                        drow[i] = d;
-                        vis[i].1 = z;
-                    } else {
-                        vis[i].1 = 0.0;
+                        drow[i] = cam_z(f.pos);
+                    }
+                    None => {
+                        // Find the nearest surviving fragment under this pixel.
+                        let (x, y) = ((i % w) as f64 + 0.5, (y0 as usize + i / w) as f64 + 0.5);
+                        let mut best: Option<(f32, [f32; 4], f32)> = None;
+                        for &tj in &ob[band] {
+                            if tj == ti {
+                                continue;
+                            }
+                            let t2 = &opaque[tj as usize];
+                            if (x as i32) < t2.bbox[0] || (x as i32) >= t2.bbox[2] || (y as i32) < t2.bbox[1] || (y as i32) >= t2.bbox[3] {
+                                continue;
+                            }
+                            if let Some((z, l2)) = cover(t2, x, y)
+                                && best.is_none_or(|b| z > b.0)
+                            {
+                                let f2 = frag(s, t2, l2);
+                                if let Some(c) = shade_at_pixel(s, &f2, pixel) {
+                                    best = Some((z, c, cam_z(f2.pos)));
+                                }
+                            }
+                        }
+                        if let Some((z, c, d)) = best {
+                            crow[i] = c;
+                            drow[i] = d;
+                            vis[i].1 = z;
+                        } else {
+                            vis[i].1 = 0.0;
+                        }
                     }
                 }
             }
-        }
-        // Transparent fragments in order, over the opaque result.
-        for &ti in &tb[band] {
-            let t = &trans[ti as usize];
-            for y in t.bbox[1].max(y0)..t.bbox[3].min(y0 + rows as i32) {
-                let r = (y - y0) as usize * w;
-                for x in t.bbox[0]..t.bbox[2] {
-                    let i = r + x as usize;
-                    if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5)
-                        && z > vis[i].1
-                        && z <= 1.0
-                        && let Some(c) = shade_at_pixel(s, &frag(s, t, l), [x, y])
-                    {
-                        let d = crow[i];
-                        let k = 1.0 - c[3];
-                        crow[i] = [c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k];
+            // Transparent fragments in order, over the opaque result.
+            for &ti in &tb[band] {
+                let t = &trans[ti as usize];
+                for y in t.bbox[1].max(y0)..t.bbox[3].min(y0 + rows as i32) {
+                    let r = (y - y0) as usize * w;
+                    for x in t.bbox[0]..t.bbox[2] {
+                        let i = r + x as usize;
+                        if let Some((z, l)) = cover(t, x as f64 + 0.5, y as f64 + 0.5)
+                            && z > vis[i].1
+                            && z <= 1.0
+                            && let Some(c) = shade_at_pixel(s, &frag(s, t, l), [x, y])
+                        {
+                            let d = crow[i];
+                            let k = 1.0 - c[3];
+                            crow[i] = [c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k];
+                        }
                     }
                 }
             }
-        }
-    });
-    Target { width: s.width, height: s.height, color, depth }
+            Ok(())
+        },
+    )?;
+    Ok(Target { width: s.width, height: s.height, color, depth })
+}
+
+fn filled<T: Clone>(len: usize, value: T) -> Result<Vec<T>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|e| format!("cannot allocate Advanced 3D raster buffer: {e}"))?;
+    v.resize(len, value);
+    Ok(v)
 }
 
 // ---------------------------------------------------------------- shadow maps
@@ -331,15 +368,14 @@ fn basis(eye: [f64; 3], fwd: [f64; 3], down: [f64; 3]) -> [[f32; 4]; 3] {
 }
 
 /// Rasterise the shadow-casting triangles' light-space depth into `m`'s texels.
-fn shadow_raster(s: &Scene, m: &ShadowMap, casters: &[usize]) -> Vec<f32> {
+fn shadow_raster(s: &Scene, m: &ShadowMap, casters: &[usize], d: &mut [f32]) {
     let n = m.size as usize;
-    let mut d = vec![f32::INFINITY; n * n];
     let c = n as f32 * 0.5;
     const NEAR: f32 = 1.0;
     for &t in casters {
-        let ids = [s.indices[3 * t] as usize, s.indices[3 * t + 1] as usize, s.indices[3 * t + 2] as usize];
-        let mat = &s.materials[s.vertices[ids[0]].material as usize];
-        let alpha_tex = (mat.alpha_mode != 0 && mat.tex_base >= 0).then(|| &s.textures[mat.tex_base as usize]);
+        let Some(ids) = triangle(s, t.saturating_mul(3)) else { continue };
+        let Some(mat) = s.materials.get(s.vertices[ids[0]].material as usize) else { continue };
+        let alpha_tex = (mat.alpha_mode != 0 && mat.tex_base >= 0).then(|| s.textures.get(mat.tex_base as usize)).flatten();
         // Light space, clipped against the near plane (perspective).
         let q: Vec<([f32; 3], [f32; 2])> = ids
             .iter()
@@ -423,7 +459,6 @@ fn shadow_raster(s: &Scene, m: &ShadowMap, casters: &[usize]) -> Vec<f32> {
             }
         }
     }
-    d
 }
 
 /// Hard cap on the shadow depth texels one render allocates (f32 depth texels).
@@ -501,16 +536,44 @@ pub(crate) fn shadow_sizes(width: u32, height: u32, draft: bool, kinds: &[u32]) 
     sizes.into_iter().map(|z| (z > 0).then_some(z)).collect()
 }
 
-/// Build the shadow maps of every shadow-casting light (lights marked `shadow == 0`).
-pub(crate) fn shadow_maps(s: &mut Scene, draft: bool) {
+/// The Environment light's shadow map: one orthographic map over the scene's bounding sphere
+/// from its dominant direction (the light travels from the bright region into the scene), like
+/// a parallel light's.
+fn env_shadow_map(e: EnvInfo, centre: [f64; 3], radius: f64, size: u32) -> ShadowMap {
+    // After Effects' environment-light shadows are soft out of the box, and this
+    // map covers the whole scene bounding sphere — not the view — so its texels
+    // can be coarse (all the more in a draft render's flat 512 budget). A
+    // penumbra of at least eight output pixels, or four map texels where those
+    // are coarser, keeps the edge smooth at any map resolution; Shadow Diffusion
+    // widens it further, as for the other lights.
+    let texel = 2.0 * radius / size as f64;
+    let soft = (4.0 * texel).max(8.0) + (e.shadow_diffusion as f64 * 0.5).min(24.0);
+    let sun = e.sun.map(|v| v as f64);
+    let dir = [-sun[0], -sun[1], -sun[2]];
+    let eye = [centre[0] + sun[0] * radius * 2.0, centre[1] + sun[1] * radius * 2.0, centre[2] + sun[2] * radius * 2.0];
+    let hint = if dir[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let focal = (size as f64 * 0.5 / radius) as f32;
+    ShadowMap { view: basis(eye, dir, hint), focal, ortho: true, size, offset: 0, bias: 1.5, radius: soft as f32 }
+}
+
+/// Build the shadow maps of every shadow-casting light (lights marked `shadow == 0`), and of
+/// the Environment light when it casts shadows and its image has a dominant direction (marked
+/// `env.shadow == 0`, `env.sun != [0; 3]`): one map from that direction, like a parallel light.
+pub(crate) fn shadow_maps(s: &mut Scene, draft: bool) -> Result<(), String> {
     let casters: Vec<usize> = (0..s.indices.len() / 3)
-        .filter(|&t| s.materials.get(s.vertices[s.indices[3 * t] as usize].material as usize).is_some_and(|m| m.casts_shadows))
+        .filter(|&t| triangle(s, t * 3).and_then(|ids| s.materials.get(s.vertices[ids[0]].material as usize)).is_some_and(|m| m.casts_shadows))
         .collect();
+    // The Environment light casts a shadow when marked and its image has a dominant direction;
+    // with nothing to cast one, its mark is cleared either way.
+    let env_shadow = !casters.is_empty() && s.env.is_some_and(|e| e.shadow == 0 && e.sun != [0.0; 3]);
+    if !env_shadow && let Some(e) = &mut s.env {
+        e.shadow = -1;
+    }
     if casters.is_empty() {
         for l in &mut s.lights {
             l.shadow = -1;
         }
-        return;
+        return Ok(());
     }
     // Bounding sphere of the scene (parallel lights' orthographic frustum).
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
@@ -537,6 +600,8 @@ pub(crate) fn shadow_maps(s: &mut Scene, draft: bool) {
                 1
             }
         })
+        // The Environment light's map is a single orthographic one.
+        .chain(std::iter::once(if env_shadow { 1 } else { 0 }))
         .collect();
     let sizes = shadow_sizes(s.width, s.height, draft, &kinds);
     let mut maps: Vec<ShadowMap> = vec![];
@@ -584,10 +649,81 @@ pub(crate) fn shadow_maps(s: &mut Scene, draft: bool) {
         }
         s.lights[li].shadow = first;
     }
-    let texels: Vec<Vec<f32>> = maps.par_iter().map(|m| shadow_raster(s, m, &casters)).collect();
-    for (m, t) in maps.iter_mut().zip(texels) {
-        m.offset = s.shadow_texels.len() as u32;
-        s.shadow_texels.extend(t);
+    // The Environment light's shadow: one orthographic map over the scene from its dominant
+    // direction (the light travels from the bright region into the scene), after the lights'.
+    if env_shadow && let Some(e) = s.env {
+        match sizes.get(s.lights.len()).copied().flatten() {
+            Some(size) => {
+                let first = maps.len() as i32;
+                maps.push(env_shadow_map(e, centre, radius, size));
+                if let Some(e) = &mut s.env {
+                    e.shadow = first;
+                }
+            }
+            // The texel budget dropped it.
+            None => {
+                if let Some(e) = &mut s.env {
+                    e.shadow = -1;
+                }
+            }
+        }
     }
+    s.shadow_texels = shadow_slab(s, &mut maps, &casters)?;
     s.shadows = maps;
+    Ok(())
+}
+
+/// Reserve one packed slab, then rasterise directly into disjoint faces in parallel.
+fn shadow_slab(s: &Scene, maps: &mut [ShadowMap], casters: &[usize]) -> Result<Vec<f32>, String> {
+    let mut end = 0u64;
+    for m in &mut *maps {
+        if m.size == 0 || m.size > 4096 {
+            return Err("Advanced 3D shadow has an invalid map size".into());
+        }
+        m.offset = u32::try_from(end).map_err(|_| "Advanced 3D shadow offset overflow")?;
+        end = end.checked_add(u64::from(m.size) * u64::from(m.size)).ok_or("Advanced 3D shadow texel count overflow")?;
+        if end > MAX_SHADOW_TEXELS {
+            return Err("Advanced 3D shadows exceed the scene memory budget".into());
+        }
+    }
+    let mut texels = filled(usize::try_from(end).map_err(|_| "Advanced 3D shadow allocation exceeds address space")?, f32::INFINITY)?;
+    let mut work = Vec::new();
+    work.try_reserve_exact(maps.len()).map_err(|e| format!("cannot allocate Advanced 3D shadow jobs: {e}"))?;
+    let mut rest = texels.as_mut_slice();
+    for m in &*maps {
+        let count = (m.size as usize) * (m.size as usize);
+        let (face, tail) = rest.split_at_mut_checked(count).ok_or("Advanced 3D shadow layout is inconsistent")?;
+        work.push((m, face));
+        rest = tail;
+    }
+    work.into_par_iter().for_each(|(map, face)| shadow_raster(s, map, casters, face));
+    Ok(texels)
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_raster_sizes_and_indices_return_errors_before_parallel_work() {
+        for (width, height) in [(0, 24), (24, 0), (u32::MAX, u32::MAX)] {
+            let scene = Scene { width, height, ..Scene::default() };
+            assert!(try_render(&scene).is_err());
+        }
+        let mut scene = Scene { width: 8, height: 8, opaque_count: 4, ..Scene::default() };
+        assert!(try_render(&scene).is_err());
+        scene.opaque_count = 3;
+        scene.indices = vec![0, 1, 2];
+        assert!(try_render(&scene).is_err());
+    }
+
+    #[test]
+    fn packed_shadows_keep_contiguous_offsets_and_clear_depth() {
+        let map = |size| ShadowMap { view: [[0.0; 4]; 3], focal: 1.0, ortho: true, size, offset: 999, bias: 1.5, radius: 1.0 };
+        let mut maps = [map(4), map(9), map(2)];
+        let slab = shadow_slab(&Scene::default(), &mut maps, &[]).unwrap();
+        assert_eq!(maps.map(|m| m.offset), [0, 16, 97]);
+        assert_eq!(slab, vec![f32::INFINITY; 101]);
+        assert!(shadow_slab(&Scene::default(), &mut [map(4096), map(4096)], &[]).is_err());
+    }
 }

@@ -28,7 +28,9 @@ pub trait ConfigStore: Send + Sync {
     fn read_required_bounded(&self, name: &str, max_bytes: usize) -> std::io::Result<String> {
         self.read_bounded(name, max_bytes)?.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "configuration file is unavailable"))
     }
+    /// Write entry `name`, replacing any earlier text.
     fn write(&self, name: &str, data: &str) -> std::io::Result<()>;
+    /// Remove entry `name`; a missing entry is no error.
     fn remove(&self, name: &str) -> std::io::Result<()>;
     /// Names of the entries directly in `dir` (a `/`-separated name prefix such as `Scripts`),
     /// sorted. Stores that can't list return nothing.
@@ -71,6 +73,11 @@ pub trait ConfigStore: Send + Sync {
             let _ = name;
             Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "native recovery leases are unavailable"))
         }
+    }
+    /// Names of the folders directly in `dir`, sorted, like [`ConfigStore::list`].
+    fn list_dirs(&self, dir: &str) -> Vec<String> {
+        let _ = dir;
+        vec![]
     }
     /// The folder next to the configuration (default Auto-Save folder for untitled projects),
     /// in the namespace of [`ConfigStore::files`]; `None` when there is none.
@@ -155,6 +162,15 @@ impl ConfigStore for MemoryConfig {
         let Ok(m) = self.files.lock() else { return vec![] };
         m.keys().filter_map(|k| k.strip_prefix(&pre)).filter(|n| !n.is_empty() && !n.contains('/')).map(str::to_string).collect()
     }
+    /// The first name part of the keys under `dir/`.
+    fn list_dirs(&self, dir: &str) -> Vec<String> {
+        let pre = format!("{}/", dir.trim_end_matches('/'));
+        let Ok(m) = self.files.lock() else { return vec![] };
+        let mut v: Vec<String> = m.keys().filter_map(|k| k.strip_prefix(&pre)?.split_once('/')).map(|(d, _)| d.to_string()).filter(|d| !d.is_empty()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
 }
 
 /// Files in one directory, written atomically.
@@ -210,6 +226,13 @@ impl ConfigStore for DirConfig {
         names.sort();
         Ok(names)
     }
+    /// The folders in `dir`, following links like [`ConfigStore::list`] does for files.
+    fn list_dirs(&self, dir: &str) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(self.dir.join(dir)) else { return vec![] };
+        let mut v: Vec<String> = rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
     fn remove(&self, name: &str) -> std::io::Result<()> {
         match std::fs::remove_file(self.dir.join(name)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -225,20 +248,16 @@ impl ConfigStore for DirConfig {
 }
 
 fn read_file_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
-    let maximum = u64::try_from(limit).map_err(std::io::Error::other)?;
-    if length > maximum {
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "recovery needs a regular file"));
+    }
+    let length = usize::try_from(metadata.len()).map_err(std::io::Error::other)?;
+    if length > limit {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds the recovery size limit"));
     }
-    let mut data = Vec::new();
-    data.try_reserve(usize::try_from(length).map_err(std::io::Error::other)?).map_err(std::io::Error::other)?;
-    file.take(maximum.saturating_add(1)).read_to_end(&mut data)?;
-    if data.len() > limit {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds the recovery size limit"));
-    }
-    Ok(data)
+    crate::read_bytes_limited(&mut file, limit, length)
 }
 
 /// A new, empty temporary file next to `path` for an atomic write of it, and its path. The name

@@ -160,6 +160,7 @@ mod tests {
                     (Tick::ZERO, Tick::ZERO, Tick::from_seconds_f64(1.0)),
                     false,
                     48_000,
+                    2.0,
                     Arc::new(AudioFeed::suspended()),
                 )
                 .map(Opened::Playback)
@@ -187,6 +188,7 @@ mod tests {
                 playback.feed.resume();
                 feed.pull(&mut samples);
                 assert_eq!(samples, [0.25; 8]);
+                assert_eq!(playback.clock_time(), Tick::from_units(8, 48_000));
                 drop(playback);
             }
             feed.pull(&mut samples);
