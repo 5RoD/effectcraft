@@ -95,11 +95,20 @@ pub fn portable_marker(exe_dir: &Path) -> Option<PathBuf> {
 /// Create `dir` and prove a file can be written in it (a folder can exist yet be read-only).
 fn ensure_writable(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let probe = dir.join(format!(".write-test-{}", std::process::id()));
-    std::fs::write(&probe, b"")?;
-    // A leftover probe is harmless; don't fail portable mode over it.
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
+    for attempt in 0..16 {
+        let probe = dir.join(format!(".write-test-{}-{attempt}", std::process::id()));
+        match std::fs::File::create_new(&probe) {
+            Ok(file) => {
+                drop(file);
+                // A leftover probe is harmless. Only remove the file we created.
+                let _ = std::fs::remove_file(probe);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free portable write probe name"))
 }
 
 #[cfg(test)]
@@ -165,6 +174,22 @@ mod tests {
             assert!(!root.join("home").exists() && !root.join("appdata").exists(), "nothing written to the user folder");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn portable_probe_preserves_an_existing_file() {
+        let root = temp("probe");
+        let pid = std::process::id();
+        let probes = [root.join(format!(".write-test-{pid}")), root.join(format!(".write-test-{pid}-0"))];
+        for probe in &probes {
+            std::fs::write(probe, b"keep").unwrap();
+        }
+        ensure_writable(&root).unwrap();
+        for probe in &probes {
+            assert_eq!(std::fs::read(probe).unwrap(), b"keep");
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), probes.len());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
