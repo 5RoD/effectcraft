@@ -589,7 +589,7 @@ fn checked_registered_plugin_preview_retains_completed_frame_document_and_disk_c
         version: String::new(),
         author: String::new(),
         description: String::new(),
-        params: vec![PluginParam { id: "mode".into(), name: "Mode".into(), kind: PluginParamKind::Angle { default: 0.0 } }],
+        params: vec![PluginParam { id: "mode".into(), name: "Mode".into(), group: String::new(), kind: PluginParamKind::Angle { default: 0.0 } }],
     })))
     .unwrap();
     let mut session = Session::default();
@@ -771,12 +771,22 @@ fn gpu_budget_keeps_next_frames_and_never_evicts_cpu_pixels() {
         });
         FrameImage::Gpu(Arc::new(DisplayFrame { texture, width: 2, height: 2 }))
     };
-    let mut cache =
-        Cache { map: HashMap::new(), order: VecDeque::new(), bytes: 0, gpu_bytes: 0, budget: 10 * 16, gpu_budget: 4 * 16, playhead: None, scale: None };
+    let mut cache = Cache {
+        map: HashMap::new(),
+        order: VecDeque::new(),
+        bytes: 0,
+        gpu_bytes: 0,
+        budget: 10 * 16,
+        gpu_budget: 4 * 16,
+        gpu_pressure: None,
+        gpu_adjusted: None,
+        playhead: None,
+        scale: None,
+    };
     let cpu_key = key(9, 77, 0);
     cache.insert(cpu_key, FrameImage::Cpu(Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::WHITE))));
     let gpu_frames = |cache: &Cache| {
-        let mut frames: Vec<_> = cache.map.iter().filter(|(_, image)| image.is_gpu()).map(|(key, _)| key.frame).collect();
+        let mut frames: Vec<_> = cache.map.iter().filter(|(_, cached)| cached.img.is_gpu()).map(|(key, _)| key.frame).collect();
         frames.sort_unstable();
         frames
     };
@@ -871,6 +881,7 @@ fn auto_playback_worker_defers_due_calibration_and_resumes_when_paused() {
         t: Tick::ZERO,
         opts: RenderOpts { backend: Backend::Auto, ..Default::default() },
         urgent: true,
+        background: false,
         seq: 0,
         cancel: Arc::default(),
     };

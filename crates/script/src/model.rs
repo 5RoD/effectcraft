@@ -480,7 +480,7 @@ fn child(s: &Session, a: &J) -> R {
         J::String(name) => ae_order::ae_index_of_match_name(l, name).map(Some),
         _ => None,
     };
-    if std::ptr::eq(g, &l.props)
+    if std::ptr::eq(g, &*l.props)
         && ae_order::ae_slots(&l.source).is_some()
         && let Some(slot) = slot
     {

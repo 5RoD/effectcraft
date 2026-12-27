@@ -123,7 +123,7 @@ fn bubbles_on_padded_buffers() {
             let mut buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
             buf.pad(6);
             let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.5, layer_size: size, seed: 11, adjustment: false, env: Default::default() };
-            let cpu = (spec.render)(&ctx(), buf.clone());
+            let cpu = effectcraft_effects::apply(spec, &ctx(), buf.clone()).unwrap();
             let out =
                 effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("the GPU runs the effect");
             assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale), "geometry");

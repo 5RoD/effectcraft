@@ -1589,7 +1589,7 @@ fn bench_gpu(s: &Session, args: &Args) -> Result<(), Failure> {
                 let checked = if backend == Backend::Cpu {
                     r.comp_frame_checked(cid, t)
                 } else {
-                    gpu.within_memory(|| r.comp_frame_checked(cid, t)).map_err(Failure::Error)?
+                    gpu.within_memory(|| r.comp_frame_checked(cid, t)).map_err(|e| Failure::Error(e.to_string()))?
                 };
                 checked.map_err(|e| Failure::Error(e.to_string()))
             };
@@ -1632,7 +1632,7 @@ fn bench_gpu(s: &Session, args: &Args) -> Result<(), Failure> {
                 r.expr = s.expr.as_deref();
                 r.cache = Some(&gcache);
                 r.accel = Some(&gpu);
-                let frame = gpu.within_memory(|| gpu.render_display(&r, cid, t)).map_err(Failure::Error)?;
+                let frame = gpu.within_memory(|| gpu.render_display(&r, cid, t)).map_err(|e| Failure::Error(e.to_string()))?;
                 let frame = diagnostics
                     .result(frame)
                     .map_err(|e| Failure::Error(e.to_string()))?

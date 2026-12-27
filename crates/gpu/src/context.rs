@@ -50,6 +50,7 @@ const MEDIAN_FAMILY: &str = "fx_noise";
 /// kernel kept Chrome's GPU process busy past its watchdog (#1590). Family 0 is the base module.
 const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("kernels", &[], EFFECT_ENTRIES),
+    ("bloom", &[include_str!("shaders/bloom.wgsl")], crate::bloom::KERNELS),
     ("fx_color", &[include_str!("shaders/fx_lut.wgsl"), include_str!("shaders/fx_color.wgsl")], crate::fx_color::KERNELS),
     ("fx_distort", &[include_str!("shaders/fx_distort.wgsl")], crate::fx_distort::KERNELS),
     ("fx_generate", &[include_str!("shaders/fx_generate.wgsl")], crate::fx_generate::KERNELS),
@@ -76,6 +77,16 @@ const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("fx_gen2", &[include_str!("shaders/fx_gen2.wgsl")], crate::fx_gen2::KERNELS),
     ("inpaint", &[include_str!("shaders/inpaint.wgsl")], crate::inpaint::KERNELS),
 ];
+
+#[test]
+fn bloom_kernels_are_registered_with_their_shader() {
+    for entry in crate::bloom::KERNELS {
+        assert!(
+            FAMILIES.iter().any(|(_, files, kernels)| { kernels.contains(entry) && files.contains(&include_str!("shaders/bloom.wgsl")) }),
+            "missing Bloom kernel {entry}"
+        );
+    }
+}
 
 /// Module `label`: `BASE_WGSL` followed by `files`.
 fn kernel_module(device: &wgpu::Device, label: &str, files: &[&str]) -> Result<wgpu::ShaderModule, String> {
@@ -1617,10 +1628,6 @@ impl GpuContext {
         }
     }
 
-    pub(crate) fn has_kernel(&self, entry: &str) -> bool {
-        self.pipelines.contains_key(entry)
-    }
-
     /// Leave kernel `entry` out, as if it had failed to build (tests of the CPU fallback).
     #[cfg(test)]
     pub(crate) fn drop_kernel(&mut self, entry: &'static str) {
@@ -1652,6 +1659,7 @@ impl GpuContext {
             display_bgl: self.display_bgl.clone(),
             display: self.display.clone(),
             display_mip: self.display_mip.clone(),
+            rgb8: Default::default(),
             dummy_tex: self.dummy_tex.clone(),
             dummy: self.dummy.clone(),
             dummy_buf: self.dummy_buf.clone(),

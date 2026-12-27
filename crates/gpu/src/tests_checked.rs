@@ -35,7 +35,7 @@ fn checked_registered_plugins_fail_visibly_in_gpu_and_deferred_stacks_and_recove
         version: String::new(),
         author: String::new(),
         description: String::new(),
-        params: vec![PluginParam { id: "mode".into(), name: "Mode".into(), kind: PluginParamKind::Angle { default: 0.0 } }],
+        params: vec![PluginParam { id: "mode".into(), name: "Mode".into(), group: String::new(), kind: PluginParamKind::Angle { default: 0.0 } }],
     })))
     .unwrap();
     let required = std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|value| value == "1");

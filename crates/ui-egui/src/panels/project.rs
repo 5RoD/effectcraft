@@ -1240,6 +1240,25 @@ fn label_swatch(
     }
 }
 
+fn status_filter(app: &mut EffectcraftApp, ui: &mut egui::Ui, filter: Rect) {
+    let id = egui::Id::unique("project-status");
+    let pop = id.with("popup");
+    let status = app.ui.project_status;
+    let response = widgets::dropdown_tip(ui, filter, crate::i18n::tr(status.label()), Some(crate::i18n::tr("Filter by footage status")), &app.tokens, id);
+    app.auto.add("project.status", filter, status.label());
+    if response.clicked() {
+        widgets::open_popup(ui, pop);
+    }
+    if widgets::popup_is_open(ui, pop) {
+        let options: Vec<_> = crate::state::ProjectStatus::ALL.iter().map(|s| crate::i18n::tr(s.label()).to_string()).collect();
+        if let Some(index) = widgets::popup_menu(ui, pop, filter.left_bottom(), &options, crate::state::ProjectStatus::ALL.iter().position(|s| *s == status))
+            && let Some(chosen) = crate::state::ProjectStatus::ALL.get(index)
+        {
+            app.ui.project_status = *chosen;
+        }
+    }
+}
+
 /// The Project panel: the selected item's thumbnail and details (with the comps that use it), the
 /// search field, sortable column headers, and the item rows (folders, comps, footage and solids)
 /// with selection, Shift/Cmd ranges, keyboard navigation, inline rename, drag-and-drop move,
@@ -1257,22 +1276,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let filter_w = 88.0_f32.min(sr.width() * 0.45);
     let filter = Rect::from_min_max(pos2(sr.max.x - filter_w, sr.min.y), sr.max);
     let sr = Rect::from_min_max(sr.min, pos2((filter.min.x - 4.0).max(sr.min.x), sr.max.y));
-    let id = egui::Id::unique("project-status");
-    let pop = id.with("popup");
-    let status = app.ui.project_status;
-    let response = widgets::dropdown_tip(ui, filter, crate::i18n::tr(status.label()), Some(crate::i18n::tr("Filter by footage status")), &t, id);
-    app.auto.add("project.status", filter, status.label());
-    if response.clicked() {
-        widgets::open_popup(ui, pop);
-    }
-    if widgets::popup_is_open(ui, pop) {
-        let options: Vec<_> = crate::state::ProjectStatus::ALL.iter().map(|s| crate::i18n::tr(s.label()).to_string()).collect();
-        if let Some(index) = widgets::popup_menu(ui, pop, filter.left_bottom(), &options, crate::state::ProjectStatus::ALL.iter().position(|s| *s == status))
-            && let Some(chosen) = crate::state::ProjectStatus::ALL.get(index)
-        {
-            app.ui.project_status = *chosen;
-        }
-    }
+    status_filter(app, ui, filter);
     let mut q = app.ui.project_search.clone();
     let response = widgets::search_field(ui, sr, &mut q, crate::i18n::tr("Search project"), &t);
     if ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("focus-project-search"))).unwrap_or(false) {

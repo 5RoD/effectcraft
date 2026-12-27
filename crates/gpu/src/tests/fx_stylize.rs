@@ -61,7 +61,7 @@ fn posterize_quantized_premultiplied_boundaries() {
             let mut img = crate::tests::pattern(seed, 70, 44);
             effectcraft_render::color::quantize(&mut img, 255.0);
             let input = effectcraft_effects::Buf { img, offset: [0.0; 2], scale: 1.0 };
-            let cpu = (spec.render)(&ctx(), input.clone());
+            let cpu = effectcraft_effects::apply(spec, &ctx(), input.clone()).unwrap();
             let gpu = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).unwrap();
             for (i, (want, got)) in cpu.img.data.iter().zip(&gpu.img.data).enumerate() {
                 for c in 0..4 {
@@ -96,7 +96,7 @@ fn arbitrary_map_signed_fractional_and_near_zero_wraps() {
             *px = [v * a, v * a, v * a, a];
         }
         let input = effectcraft_effects::Buf { img, offset: [0.0; 2], scale: 1.0 };
-        let cpu = (spec.render)(&ctx(), input.clone());
+        let cpu = effectcraft_effects::apply(spec, &ctx(), input.clone()).unwrap();
         let gpu = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).unwrap();
         for (i, (want, got)) in cpu.img.data.iter().zip(&gpu.img.data).enumerate() {
             for c in 0..4 {
@@ -320,7 +320,7 @@ fn posterize_matches_the_cpu_on_every_8bpc_pair() {
         }
         let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale: 1.0 };
         let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: Default::default() };
-        let cpu = (spec.render)(&ctx(), buf.clone());
+        let cpu = effectcraft_effects::apply(spec, &ctx(), buf.clone()).unwrap();
         let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("the GPU runs the effect");
         let bad: Vec<(usize, usize)> =
             cpu.img.data.iter().zip(&out.img.data).enumerate().filter(|(_, (c, o))| c != o).map(|(i, _)| ((i % 256).min(i / 256 + 1), i / 256 + 1)).collect();

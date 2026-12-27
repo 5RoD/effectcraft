@@ -308,7 +308,7 @@ impl FrameSeg {
                 n += 1.0;
             }
         }
-        (n > 0.0).then(|| [sx / n, sy / n])
+        if n > 0.0 { Some([sx / n, sy / n]) } else { None }
     }
 
     /// A compact binary form (to ship a segmentation between engine instances, e.g. from a Web

@@ -45,7 +45,9 @@ fn remap_of(p: &Project) -> Vec<Property> {
         let ItemKind::Comp(c) = &item.kind else { continue };
         for l in &c.layers {
             if let Some(r) = l.props.prop("timeRemap") {
-                v.push(Property { uid: 0, ..r.clone() });
+                let mut remap = r.clone();
+                remap.uid = 0;
+                v.push(remap);
             }
         }
     }
@@ -110,7 +112,7 @@ fn remaps_built_in_code_come_back() {
             r.expr = Some(Expression { text: "time * 0.5".into(), enabled: true });
             r
         }),
-        ("static", Property { value: Value::Scalar(1.2), ..remap_prop(Vec::new()) }),
+        ("static", Property::new(9_000, "timeRemap", "Time Remap", Value::Scalar(1.2))),
     ];
     for (name, prop) in cases {
         let p1 = remapped(prop.clone());
@@ -175,7 +177,7 @@ fn hostile_remaps_never_panic() {
         remap_prop(vec![key(-10.0, Value::Scalar(1e300)), key(1e9, Value::Scalar(-1e300))]),
         remap_prop(vec![key(1.0, Value::Vec3([1.0, 2.0, 3.0])), key(1.0, Value::Bool(true))]),
         remap_prop(many),
-        Property { value: Value::Scalar(f64::NAN), ..remap_prop(Vec::new()) },
+        Property::new(9_000, "timeRemap", "Time Remap", Value::Scalar(f64::NAN)),
     ];
     for prop in cases {
         let r = export_all(&remapped(prop));

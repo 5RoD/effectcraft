@@ -450,7 +450,7 @@ impl Accelerator for Gpu {
             })
         }))
         .map_err(|_| "packed GPU frame was rejected by the driver".to_owned())?;
-        diagnostics.result(result).map_err(|error| error.to_string())?
+        diagnostics.result(result).map_err(|error| error.to_string())?.map_err(|error| error.to_string())
     }
 
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {

@@ -140,7 +140,6 @@ pub(crate) fn add_canonical_test_fonts() {
     });
 }
 mod ui_5rod_shortcuts;
-mod ui_accessibility;
 mod ui_camera_navigation;
 mod ui_checked_web;
 mod ui_ease_curves;

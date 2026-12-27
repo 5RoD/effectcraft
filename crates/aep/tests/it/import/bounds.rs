@@ -334,7 +334,7 @@ fn a_mask_path_ease_speed_beyond_the_limit_is_not_imported() {
         .filter_map(|i| if let ItemKind::Comp(c) = &i.kind { Some(c.layers.iter().cloned().collect::<Vec<_>>()) } else { None })
         .flatten()
         .flat_map(|l| l.props.sub("masks").map(|m| m.groups().filter_map(|g| g.prop("path").cloned()).collect::<Vec<_>>()).unwrap_or_default())
-        .flat_map(|p| p.keys)
+        .flat_map(|p| p.into_data().keys)
         .flat_map(|k| k.in_ease.into_iter().chain(k.out_ease).map(|e| e.speed))
         .collect();
     assert!(speeds.iter().all(|s| s.abs() <= 1e11), "{speeds:?}");

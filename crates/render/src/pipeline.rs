@@ -1,6 +1,6 @@
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::footage::{FootageSource, is_vector_footage};
-use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
+use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
@@ -1789,6 +1789,12 @@ fn expand_frame8(fr: &crate::disk_cache::Frame8) -> Result<Vec<effectcraft_raste
     Ok(data)
 }
 
+/// Snap cells can be finer than 1/16 unit: preserve every coordinate bit so visible
+/// clips cannot collide with another cell or the empty behind-camera raster.
+pub(crate) fn raster_clip_key(key: u64, clip: kurbo::Rect) -> u64 {
+    [clip.x0, clip.y0, clip.x1, clip.y1].iter().fold(cache::derive(key, 0xc11b), |key, coordinate| cache::derive(key, coordinate.to_bits()))
+}
+
 #[cfg(test)]
 mod frame8_tests {
     use super::expand_frame8;
@@ -1803,10 +1809,4 @@ mod frame8_tests {
         }
         assert!(expand_frame8(&Frame8 { width: u32::MAX, height: 1, rgba: vec![] }).is_err());
     }
-}
-
-/// Snap cells can be finer than 1/16 unit: preserve every coordinate bit so visible
-/// clips cannot collide with another cell or the empty behind-camera raster.
-pub(crate) fn raster_clip_key(key: u64, clip: kurbo::Rect) -> u64 {
-    [clip.x0, clip.y0, clip.x1, clip.y1].iter().fold(cache::derive(key, 0xc11b), |key, coordinate| cache::derive(key, coordinate.to_bits()))
 }

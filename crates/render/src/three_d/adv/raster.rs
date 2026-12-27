@@ -232,7 +232,7 @@ pub fn try_render(s: &Scene) -> Result<Target, String> {
     crate::raster_bounds::solid(s.width, s.height, 1.0)?;
     let (w, h) = (s.width as usize, s.height as usize);
     let opaque_count = s.opaque_count as usize;
-    if opaque_count > s.indices.len() || opaque_count % 3 != 0 || s.indices.len() % 3 != 0 {
+    if opaque_count > s.indices.len() || !opaque_count.is_multiple_of(3) || !s.indices.len().is_multiple_of(3) {
         return Err("Advanced 3D scene has an invalid triangle index layout".into());
     }
     let clip: Vec<[f32; 4]> = s.vertices.iter().map(|v| mat_mul(&s.clip, v.pos)).collect();

@@ -171,30 +171,6 @@ fn take_snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"width": w, "height": h, "time": t.seconds()}))
 }
 
-#[cfg(test)]
-mod snapshot_transactions {
-    use super::*;
-    use effectcraft_project::{BitDepth, ItemId, LayerId};
-
-    #[test]
-    fn failed_hdr_snapshot_preserves_the_completed_image() {
-        let mut s = Session::default();
-        let comp = ItemId(s.execute("comp.new", json!({"width": 64, "height": 36, "duration": 1})).unwrap()["comp"].as_u64().unwrap());
-        let layer = LayerId(s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap());
-        s.execute("effect.apply", json!({"layers": [layer.0], "effect": "Native Bloom"})).unwrap();
-        std::sync::Arc::make_mut(&mut s.project).settings.bit_depth = BitDepth::Bpc32;
-        take_snapshot(&mut s, &json!({})).unwrap();
-        let prior = s.snapshot.as_ref().unwrap().image.clone();
-        let project = std::sync::Arc::make_mut(&mut s.project);
-        let radius = project.comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.prop_mut("effects/#1/radius").unwrap();
-        radius.value = effectcraft_keyframe::Value::Scalar(f64::MAX);
-        let events = s.events.len();
-        assert!(take_snapshot(&mut s, &json!({})).is_err());
-        assert!(std::sync::Arc::ptr_eq(&prior, &s.snapshot.as_ref().unwrap().image));
-        assert_eq!(s.events.len(), events);
-    }
-}
-
 fn has_snapshot(s: &Session) -> std::result::Result<(), String> {
     if s.snapshot.is_some() { Ok(()) } else { Err("take a snapshot first (Shift+F5)".into()) }
 }
@@ -587,4 +563,28 @@ pub fn specs() -> Vec<CommandSpec> {
             new_path
         ),
     ]
+}
+
+#[cfg(test)]
+mod snapshot_transactions {
+    use super::*;
+    use effectcraft_project::{BitDepth, ItemId, LayerId};
+
+    #[test]
+    fn failed_hdr_snapshot_preserves_the_completed_image() {
+        let mut s = Session::default();
+        let comp = ItemId(s.execute("comp.new", json!({"width": 64, "height": 36, "duration": 1})).unwrap()["comp"].as_u64().unwrap());
+        let layer = LayerId(s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap());
+        s.execute("effect.apply", json!({"layers": [layer.0], "effect": "Native Bloom"})).unwrap();
+        std::sync::Arc::make_mut(&mut s.project).settings.bit_depth = BitDepth::Bpc32;
+        take_snapshot(&mut s, &json!({})).unwrap();
+        let prior = s.snapshot.as_ref().unwrap().image.clone();
+        let project = std::sync::Arc::make_mut(&mut s.project);
+        let radius = project.comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.prop_mut("effects/#1/radius").unwrap();
+        radius.value = effectcraft_keyframe::Value::Scalar(f64::MAX);
+        let events = s.events.len();
+        assert!(take_snapshot(&mut s, &json!({})).is_err());
+        assert!(std::sync::Arc::ptr_eq(&prior, &s.snapshot.as_ref().unwrap().image));
+        assert_eq!(s.events.len(), events);
+    }
 }

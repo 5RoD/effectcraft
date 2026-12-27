@@ -807,7 +807,7 @@ fn native_menu_saves_and_dialog_answers_start_background_jobs() {
     app.hooks.file_dialog_async = Some(Box::new(move |_, done| queue.lock().unwrap().push(done)));
     invoke(&mut app, &ctx, "file.saveAs", json!({})).unwrap();
     let next = dir.join("Dialog.ecproj");
-    pending.lock().unwrap().pop().unwrap()(vec![next.to_string_lossy().into_owned()]);
+    pending.lock().unwrap().pop().unwrap()(Ok(vec![next.to_string_lossy().into_owned()]));
     app.run_dialog_answers();
     assert!(app.session.is_saving(), "the dialog answer must not wait on serialisation");
     app.session.wait_jobs();

@@ -533,7 +533,7 @@ impl<'a> Cx<'a> {
         }
         let rest: Vec<u64> = ks.iter().copied().filter(|k| !probed.iter().any(|(p, _)| p == k)).collect();
         let mut done: Vec<(u64, Result<T>)> = probed.into_par_iter().map(|(k, i)| (k, encode(k, i))).collect();
-        done.extend(rest.iter().copied().zip(map_frames_while(rest.clone(), self.inflight(), gpu_live, |k| render(k, on), &encode)));
+        done.extend(rest.iter().copied().zip(map_frames_while(rest.clone(), self.inflight(), gpu_live, |k| render(k, on), encode)));
         // Back in `ks` order.
         let mut out = Vec::with_capacity(ks.len());
         for k in &ks {
@@ -1896,13 +1896,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(output.frame_size(1920, 1080, 1.0), (1280, 1440));
-        let img = run_crop_resize(Image::new(1920, 1080), &output, 1.0);
+        let img = run_crop_resize(Image::new(1920, 1080), &output, 1.0).unwrap();
         assert_eq!((img.width, img.height), (1280, 1440));
         assert_eq!(img.data.len(), 1280 * 1440);
     }
 
     /// Apply output-module geometry to a synthetic frame without rendering or writing files.
-    fn run_crop_resize(img: Image, output: &effectcraft_project::render_queue::OutputModule, scale: f64) -> Image {
+    fn run_crop_resize(img: Image, output: &effectcraft_project::render_queue::OutputModule, scale: f64) -> Result<Image> {
         use effectcraft_project::render_queue::RenderSettings;
         let project = Project::default();
         let settings = RenderSettings { resolution: scale, ..Default::default() };
@@ -1943,7 +1943,7 @@ mod tests {
             ] {
                 let output = OutputModule { crop, resize, ..Default::default() };
                 assert_eq!(output.frame_size(8, 6, scale), expected);
-                let img = run_crop_resize(Image::filled(8, 6, [0.25, 0.0, 0.0, 0.5]), &output, scale);
+                let img = run_crop_resize(Image::filled(8, 6, [0.25, 0.0, 0.0, 0.5]), &output, scale).unwrap();
                 assert_eq!((img.width, img.height), expected, "{crop:?}, {resize:?}, scale {scale}");
                 assert_eq!(img.data.len(), expected.0 as usize * expected.1 as usize);
             }
@@ -1955,15 +1955,20 @@ mod tests {
     fn crop_resize_zero_and_extreme_sizes_stay_bounded() {
         use effectcraft_project::render_queue::{Crop, OutputModule, Resize};
         for quality in [ResizeQuality::Low, ResizeQuality::High] {
+            let output = OutputModule {
+                crop: Crop { enabled: true, left: 1, top: 1, ..Default::default() },
+                resize: Resize { enabled: true, width: 2, height: 3, lock_aspect: false, quality },
+                ..Default::default()
+            };
+            assert!(run_crop_resize(Image::new(0, 0), &output, 1.0).is_err());
             for (size, crop, width, height, expected) in [
                 ((8, 6), Crop::default(), 0, 0, (1, 1)),
                 ((8, 1), Crop::default(), u32::MAX, 1, (30_000, 1)),
                 ((1, 8), Crop::default(), 1, u32::MAX, (1, 30_000)),
                 ((8, 6), Crop { enabled: true, left: 20_000, right: 20_000, ..Default::default() }, 2, 3, (2, 3)),
-                ((0, 0), Crop { enabled: true, left: 1, top: 1, ..Default::default() }, 2, 3, (2, 3)),
             ] {
                 let output = OutputModule { crop, resize: Resize { enabled: true, width, height, lock_aspect: false, quality }, ..Default::default() };
-                let img = run_crop_resize(Image::new(size.0, size.1), &output, 1.0);
+                let img = run_crop_resize(Image::new(size.0, size.1), &output, 1.0).unwrap();
                 assert_eq!((img.width, img.height), expected);
                 assert_eq!(img.data.len(), expected.0 as usize * expected.1 as usize);
                 assert!(img.data.iter().all(|p| *p == [0.0; 4]));
@@ -2145,12 +2150,15 @@ mod packed_rgb8_export_tests {
 
     #[test]
     fn packed_rgb8_export_keeps_pixels_order_logging_and_gpu_admission() {
-        for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
-            for case in [0, 8] {
-                let (calls, peak) = compare(Mode::Good, case, depth);
-                assert_eq!(calls, 3);
-                let cap = gpu_inflight(std::env::var(GPU_INFLIGHT_ENV).ok().as_deref());
-                assert!(peak <= cap, "packed renders exceeded GPU admission");
+        for case in [0, 8] {
+            let (calls, peak) = compare(Mode::Good, case, BitDepth::Bpc8);
+            assert_eq!(calls, 3);
+            let cap = gpu_inflight_env(std::env::var(GPU_INFLIGHT_ENV).ok().as_deref()).unwrap_or(GPU_INFLIGHT_DEFAULT);
+            assert!(peak <= cap, "packed renders exceeded GPU admission");
+
+            // Higher depths must keep the float path until the final dither in pixels().
+            for depth in [BitDepth::Bpc16, BitDepth::Bpc32] {
+                assert_eq!(compare(Mode::Good, case, depth), (0, 0));
             }
         }
     }
@@ -2158,23 +2166,23 @@ mod packed_rgb8_export_tests {
     #[test]
     fn packed_rgb8_export_preserves_float_transforms_fields_alpha_and_software() {
         for case in 1..=7 {
-            assert_eq!(compare(Mode::Good, case, BitDepth::Bpc32).0, 0, "case {case}");
+            assert_eq!(compare(Mode::Good, case, BitDepth::Bpc8).0, 0, "case {case}");
         }
         for mode in [Mode::Deferred, Mode::Retired] {
-            assert_eq!(compare(mode, 0, BitDepth::Bpc32).0, 0);
+            assert_eq!(compare(mode, 0, BitDepth::Bpc8).0, 0);
         }
-        assert_eq!(compare(Mode::Unsupported, 0, BitDepth::Bpc32).0, 3);
+        assert_eq!(compare(Mode::Unsupported, 0, BitDepth::Bpc8).0, 3);
     }
 
     #[test]
     fn packed_rgb8_export_retries_failures_and_discards_provisional_pixels() {
         for mode in [Mode::Error, Mode::Diagnostic] {
-            assert_eq!(compare(mode, 0, BitDepth::Bpc32).0, 3);
+            assert_eq!(compare(mode, 0, BitDepth::Bpc8).0, 3);
         }
     }
 
     #[test]
     fn packed_rgb8_export_rejects_malformed_backend_buffers() {
-        assert!(compare(Mode::Malformed, 0, BitDepth::Bpc32).0 > 0);
+        assert!(compare(Mode::Malformed, 0, BitDepth::Bpc8).0 > 0);
     }
 }

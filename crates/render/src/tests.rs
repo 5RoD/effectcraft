@@ -1629,6 +1629,7 @@ fn checked_registered_plugin_failure_and_panic_preserve_document_and_valid_cache
         params: vec![effectcraft_effects::plugin::PluginParam {
             id: "mode".into(),
             name: "Mode".into(),
+            group: String::new(),
             kind: effectcraft_effects::plugin::PluginParamKind::Angle { default: 0.0 },
         }],
     };

@@ -407,7 +407,7 @@ pub fn history(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
     };
     let row_h = 22.0;
-    p.text(
+    ui.painter().with_clip_rect(rect).text(
         pos2(rect.min.x + 12.0, rect.min.y + 12.0),
         Align2::LEFT_CENTER,
         format!("{} states · included in project saves", nodes.len()),
@@ -415,7 +415,6 @@ pub fn history(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         t.text_dim,
     );
     let rect = Rect::from_min_max(pos2(rect.min.x, rect.min.y + 26.0), rect.max);
-    let p = ui.painter().with_clip_rect(rect);
     let cur = nodes.iter().position(|n| n.current).unwrap_or(0);
     let scroll_id = egui::Id::unique("history-scroll");
     let mut scroll = widgets::PanelScroll::begin(ui, scroll_id, rect);

@@ -361,13 +361,14 @@ impl Cache {
     /// scale go first, with the same GPU-only filter and nearest-frame protection.
     fn victim(&self, gpu_only: bool) -> Option<usize> {
         if let Some(scale) = self.scale
-            && let Some(index) = self.order.iter().position(|key| key.scale != scale && (!gpu_only || self.map.get(key).is_some_and(FrameImage::is_gpu)))
+            && let Some(index) =
+                self.order.iter().position(|key| key.scale != scale && (!gpu_only || self.map.get(key).is_some_and(|cached| cached.img.is_gpu())))
         {
             return Some(index);
         }
         let mut farthest: Option<(i64, usize)> = None;
         for (i, k) in self.order.iter().enumerate() {
-            if gpu_only && !self.map.get(k).is_some_and(FrameImage::is_gpu) {
+            if gpu_only && !self.map.get(k).is_some_and(|cached| cached.img.is_gpu()) {
                 continue;
             }
             let Some(p) = &self.playhead else { return Some(i) };

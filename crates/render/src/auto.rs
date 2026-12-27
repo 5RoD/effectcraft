@@ -260,6 +260,45 @@ impl AutoPick {
     }
 }
 
+/// One frame [`AutoPick`] chose a side for ([`AutoPick::ticket`]): it reports the frame's time
+/// once, and ends the frame unmeasured when dropped without one.
+#[must_use = "a ticket dropped at once ends its frame unmeasured"]
+pub struct AutoTicket<'a> {
+    pick: &'a AutoPick,
+    key: AutoKey,
+    gpu: bool,
+    open: bool,
+}
+
+impl AutoTicket<'_> {
+    /// The frame renders on the GPU.
+    pub fn gpu(&self) -> bool {
+        self.gpu
+    }
+
+    /// The frame took `ms` on its side.
+    pub fn record(mut self, ms: f64) {
+        self.open = false;
+        self.pick.record(self.key, self.gpu, ms);
+    }
+
+    /// The GPU did not take the frame: it renders on the CPU, and the ticket reports from there.
+    pub fn declined(&mut self) {
+        if self.gpu {
+            self.pick.declined(self.key);
+            self.gpu = false;
+        }
+    }
+}
+
+impl Drop for AutoTicket<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            self.pick.abandoned(self.key, self.gpu);
+        }
+    }
+}
+
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
@@ -366,44 +405,5 @@ mod snapshot_tests {
             .is_err()
         );
         assert!(pick.snapshots().unwrap_err().contains("timing history is poisoned"));
-    }
-}
-
-/// One frame [`AutoPick`] chose a side for ([`AutoPick::ticket`]): it reports the frame's time
-/// once, and ends the frame unmeasured when dropped without one.
-#[must_use = "a ticket dropped at once ends its frame unmeasured"]
-pub struct AutoTicket<'a> {
-    pick: &'a AutoPick,
-    key: AutoKey,
-    gpu: bool,
-    open: bool,
-}
-
-impl AutoTicket<'_> {
-    /// The frame renders on the GPU.
-    pub fn gpu(&self) -> bool {
-        self.gpu
-    }
-
-    /// The frame took `ms` on its side.
-    pub fn record(mut self, ms: f64) {
-        self.open = false;
-        self.pick.record(self.key, self.gpu, ms);
-    }
-
-    /// The GPU did not take the frame: it renders on the CPU, and the ticket reports from there.
-    pub fn declined(&mut self) {
-        if self.gpu {
-            self.pick.declined(self.key);
-            self.gpu = false;
-        }
-    }
-}
-
-impl Drop for AutoTicket<'_> {
-    fn drop(&mut self) {
-        if self.open {
-            self.pick.abandoned(self.key, self.gpu);
-        }
     }
 }
