@@ -143,14 +143,9 @@ pub fn encode(project: &Arc<Project>, history: &History, compact: bool) -> Resul
 }
 
 pub fn encode_with_view(project: &Arc<Project>, history: &History, compact: bool, view: &effectcraft_project::SavedView) -> Result<String> {
-    let text = project.to_file_json_with_view(view)?;
+    let text = project.to_file_json_with_view(view, compact)?;
     if history.undo.is_empty() && history.redo.is_empty() && history.branches.is_empty() {
-        return if compact {
-            let v: Value = serde_json::from_str(&text).map_err(invalid)?;
-            serde_json::to_string(&v).map_err(invalid)
-        } else {
-            Ok(text)
-        };
+        return Ok(text);
     }
     let mut archive = Archive { version: VERSION, states: vec![], items: vec![], layers: vec![], undo: vec![], redo: vec![], branches: vec![] };
     let mut states = HashMap::new();
@@ -328,7 +323,7 @@ fn decode_archive(text: &str, history: Option<Value>, current: &Arc<Project>, do
         match (&mut item.kind, stored.layers) {
             (ItemKind::Comp(comp), Some(refs)) if comp.layers.is_empty() => {
                 Arc::make_mut(comp).layers =
-                    refs.into_iter().map(|i| layers.get(i).cloned().ok_or_else(|| invalid("invalid composition layer"))).collect::<Result<Vec<_>>>()?;
+                    refs.into_iter().map(|i| layers.get(i).cloned().ok_or_else(|| invalid("invalid composition layer"))).collect::<Result<Vec<_>>>()?.into();
             }
             (ItemKind::Comp(_), _) | (_, Some(_)) => return Err(invalid("invalid composition metadata")),
             _ => {}

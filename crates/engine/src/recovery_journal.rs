@@ -194,7 +194,7 @@ impl ProjectChange {
                     for id in layers.order {
                         ordered.push(available.remove(&id).ok_or_else(|| error("missing or repeated layer"))?);
                     }
-                    Arc::make_mut(comp).layers = ordered;
+                    Arc::make_mut(comp).layers = ordered.into();
                 }
                 (ItemKind::Comp(_), _) | (_, Some(_)) => return Err(error("invalid composition metadata")),
                 _ => {}

@@ -23,11 +23,25 @@ pub(crate) fn check_idle(session: &Session) -> Result<()> {
     Ok(())
 }
 
+/// Share the on-disk encoding between synchronous and background saves.
+pub(crate) fn encode_document(
+    project: &Arc<effectcraft_project::Project>,
+    history: &crate::history::History,
+    view: &effectcraft_project::SavedView,
+    path: &str,
+    compact: bool,
+) -> Result<String> {
+    let xml = crate::xml_project::is_xml_path(path);
+    let json = crate::history_file::encode_with_view(project, history, compact && !xml, view)?;
+    if xml { crate::xml_project::to_xml(&json).map_err(EngineError::Other) } else { Ok(json) }
+}
+
 pub(crate) fn start(session: &mut Session, path: &str) -> Result<Value> {
     check_idle(session)?;
     let project = session.project.clone();
     let history = session.history.clone();
     let view = session.saved_view();
+    let compact = session.prefs.project.compact_project_files;
     let revision = session.revision;
     let epoch = session.script_ui.project_epoch;
     let origin = session.path.clone();
@@ -36,8 +50,7 @@ pub(crate) fn start(session: &mut Session, path: &str) -> Result<Value> {
     session.spawn_task(TASK_KIND, format!("Saving {path}"), false, move |ctl| {
         crate::guard::guarded("background project save", || {
             ctl.message("Serialising project and complete edit history");
-            let json = crate::history_file::encode_with_view(&project, &history, false, &view)?;
-            let text = if crate::xml_project::is_xml_path(&path) { crate::xml_project::to_xml(&json).map_err(EngineError::Other)? } else { json };
+            let text = encode_document(&project, &history, &view, &path, compact)?;
             ctl.message("Writing project");
             services.write_file(&path, text.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
             let bytes = text.len();
@@ -192,6 +205,29 @@ mod tests {
             assert!(session.path.is_none() && session.needs_save() && !session.is_saving());
             assert!(files.written.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn compact_background_and_sync_saves_preserve_all_branch_states() {
+        let files = Arc::new(Files::default());
+        let mut session = session(files.clone());
+        session.prefs.project.compact_project_files = true;
+        session.execute("layer.newNull", json!({"name": "First future"})).unwrap();
+        session.execute("edit.undo", json!({})).unwrap();
+        session.execute("layer.newNull", json!({"name": "Second future"})).unwrap();
+        session.execute("file.saveAs", json!({"path": "compact-one.ecproj"})).unwrap();
+        session.execute("file.saveAs", json!({"path": "compact-two.ecproj", "background": true})).unwrap();
+        session.wait_jobs();
+        let written = files.written.lock().unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0].1, written[1].1);
+        assert!(!written[0].1.contains(&b'\n'));
+        let text = std::str::from_utf8(&written[0].1).unwrap();
+        let project = Arc::new(effectcraft_project::Project::from_json(text).unwrap());
+        let (_, recovered) = crate::history_file::read_metadata_at(text, &project, None);
+        let history = recovered.unwrap().unwrap();
+        assert_eq!(history.branches.len(), session.history.branches.len());
+        assert_eq!(history.branches[0].steps[0].0, session.history.branches[0].steps[0].0);
     }
 
     #[test]

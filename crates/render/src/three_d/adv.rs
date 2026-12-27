@@ -35,7 +35,12 @@ pub(crate) fn active(r: &Renderer, ctx: &EvalCtx) -> bool {
 /// Box-filter a supersampled target down by `k`: (premultiplied colour, mean depth of the
 /// covered subsamples, ∞ where none).
 pub fn resolve(t: &Target, k: u32) -> (Image, Vec<f32>) {
+    let k = k.max(1);
     let (w, h) = (t.width / k, t.height / k);
+    let pixels = (t.width as usize).checked_mul(t.height as usize);
+    if w == 0 || h == 0 || pixels != Some(t.color.len()) || pixels != Some(t.depth.len()) {
+        return (Image::new(1, 1), vec![f32::INFINITY]);
+    }
     let mut img = Image::new(w, h);
     let mut depth = vec![f32::INFINITY; (w * h) as usize];
     let n = (k * k) as f32;
@@ -88,9 +93,41 @@ pub fn scene_of(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) ->
 }
 
 /// Rasterise one scene (GPU when available, else CPU) and resolve it.
-fn raster_resolved(r: &Renderer, s: &Scene) -> (Image, Vec<f32>) {
-    let target = r.active_accel().and_then(|a| a.raster_3d(s)).filter(|t| t.width == s.width && t.height == s.height).unwrap_or_else(|| raster::render(s));
-    resolve(&target, s.ssaa.max(1))
+fn raster_resolved(r: &Renderer, ctx: &EvalCtx, s: &Scene) -> Rendered {
+    let target = r.active_accel().and_then(|a| a.raster_3d(s)).filter(|t| t.width == s.width && t.height == s.height);
+    let target = match target.map_or_else(|| raster::try_render(s), Ok) {
+        Ok(target) => target,
+        Err(message) => {
+            note_raster_failure(r, ctx, message);
+            return None;
+        }
+    };
+    if s.ssaa <= 1 {
+        // No downsample needed: consume the native CPU or readback buffers without copying.
+        let Target { width, height, color, depth } = target;
+        let pixels = (width as usize).checked_mul(height as usize);
+        if pixels != Some(color.len()) || pixels != Some(depth.len()) {
+            note_raster_failure(r, ctx, "Advanced 3D target storage does not match the scene".into());
+            return None;
+        }
+        return Some((Image { width, height, data: color }, depth));
+    }
+    Some(resolve(&target, s.ssaa))
+}
+
+pub(super) fn note_raster_failure(r: &Renderer, ctx: &EvalCtx, message: String) {
+    if let Some(diagnostics) = r.diagnostics {
+        diagnostics.record(crate::FrameFailure {
+            comp: ctx.comp_id,
+            layer: effectcraft_project::LayerId(0),
+            effect_uid: 0,
+            effect_id: "render.raster".into(),
+            time: ctx.time,
+            message,
+        });
+    } else {
+        log::warn!("Advanced 3D raster: {message}");
+    }
 }
 
 /// Number of motion-blur sub-samples for a set of layers (1 = none blurred).
@@ -168,7 +205,7 @@ pub fn render_prepared(p: &Prepared) -> Rendered {
         if s.indices.is_empty() {
             return None;
         }
-        raster_resolved(r, &s)
+        raster_resolved(r, p.ctx, &s)?
     } else {
         let mut acc = Image::new(out.0, out.1);
         let mut depth = vec![f32::INFINITY; (out.0 * out.1) as usize];
@@ -180,7 +217,7 @@ pub fn render_prepared(p: &Prepared) -> Rendered {
                 continue;
             }
             any = true;
-            let (img, d) = raster_resolved(r, &s);
+            let (img, d) = raster_resolved(r, p.ctx, &s)?;
             acc.data.par_iter_mut().zip(img.data.par_iter()).for_each(|(a, p)| {
                 for c in 0..4 {
                     a[c] += p[c] * k;

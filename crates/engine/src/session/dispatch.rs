@@ -12,6 +12,9 @@ impl Session {
         if self.recovery_journal.depth >= 64 {
             return Err(EngineError::Other(format!("command `{id}` exceeds the 64-level nesting limit; reduce recursive command or script calls")));
         }
+        if self.script_ui.render_host.is_some() && !crate::scriptui::allowed_during_render(id) {
+            return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
+        }
         let spec = commands::find(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         if let Err(why) = (spec.enabled)(self) {
             // Explicit targets (agents, scripts) don't need a UI selection.
@@ -24,14 +27,23 @@ impl Session {
             }
         }
         // Last-resort guard: a panicking command reports an error instead of crashing the app.
+        let nesting = crate::replay::Nesting::enter(spec.journal);
+        let caught = guard::caught();
         self.recovery_journal.depth = self.recovery_journal.depth.saturating_add(1);
         let result = guard::guarded(&format!("command `{id}`"), || (spec.run)(self, &params));
         self.recovery_journal.depth = self.recovery_journal.depth.saturating_sub(1);
         self.commit_edit_recovery();
-        let r = result?;
+        let r = crate::replay::after_command(self, id, &params, &nesting, caught, result)?;
         self.learn_observe(id, &params);
-        if spec.journal {
-            self.journal.push((id.to_string(), params));
+        if spec.journal && !nesting.inside_journaled() {
+            // Revert and Open Recent resolve a file the parameters may not name. Store
+            // the successful read as an explicit open boundary while its resolved path is known.
+            let entry = if matches!(id, "file.revert" | "file.openRecent") {
+                self.path.as_ref().map(|path| ("file.open".to_string(), serde_json::json!({"path": path})))
+            } else {
+                None
+            };
+            self.journal.push(entry.unwrap_or_else(|| (id.to_string(), params)));
             if self.journal.len() > 10_000 {
                 self.journal.drain(..1000);
             }
@@ -66,6 +78,9 @@ impl Session {
     /// Whether `id` names a known command whose `enabled` predicate returns `Ok` for this session;
     /// an unknown id or a predicate error reads as disabled.
     pub fn is_enabled(&self, id: &str) -> bool {
+        if self.script_ui.render_host.is_some() && !crate::scriptui::allowed_during_render(id) {
+            return false;
+        }
         commands::find(id).is_some_and(|c| (c.enabled)(self).is_ok())
     }
 

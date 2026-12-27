@@ -48,21 +48,23 @@ pub(crate) fn snap(
     sources: &[[f64; 2]],
     mods: egui::Modifiers,
 ) -> [f64; 2] {
-    snap_with(app, ctx, ectx, map, &SnapQuery { exclude, sources, mods, extra: &[] })
+    snap_with(app, ctx, ectx, map, &SnapQuery { exclude, sources, mods, extra: &[], along_x: None })
 }
 
 /// What [`snap_with`] snaps: the dragged features and the layers to ignore, plus `extra` layer
-/// targets (the Pan Behind layer's own box).
+/// targets (the Pan Behind layer's own box). `along_x` is the axis a Shift drag keeps to
+/// (`Some(true)`: x), whose coordinate alone snaps ([`vw::snap_along`], #3229).
 pub(crate) struct SnapQuery<'a> {
     pub exclude: &'a [LayerId],
     pub sources: &'a [[f64; 2]],
     pub mods: egui::Modifiers,
     pub extra: &'a [vw::SnapTarget],
+    pub along_x: Option<bool>,
 }
 
 /// [`snap`] with extra layer targets.
 pub(crate) fn snap_with(app: &EffectcraftApp, ctx: &egui::Context, ectx: &EvalCtx, map: &ViewerMap, q: &SnapQuery) -> [f64; 2] {
-    let SnapQuery { exclude, sources, mods, extra } = *q;
+    let SnapQuery { exclude, sources, mods, extra, along_x } = *q;
     let layers = snapping_on(app, mods);
     let v = &app.ui.viewer;
     let guides = v.snap_guides && v.guides;
@@ -75,7 +77,12 @@ pub(crate) fn snap_with(app: &EffectcraftApp, ctx: &egui::Context, ectx: &EvalCt
     if layers {
         targets.extend_from_slice(extra);
     }
-    match vw::snap(sources, &targets, SNAP_PX / map.zoom.max(1e-3) as f64) {
+    let tol = SNAP_PX / map.zoom.max(1e-3) as f64;
+    let hit = match along_x {
+        Some(x) => vw::snap_along(sources, &targets, tol, x),
+        None => vw::snap(sources, &targets, tol),
+    };
+    match hit {
         Some(s) => {
             let d = s.delta;
             ctx.data_mut(|dd| dd.insert_temp(snap_id(), s));
@@ -343,14 +350,34 @@ pub(crate) fn showing_snapshot(app: &EffectcraftApp, ctx: &egui::Context) -> boo
     app.session.snapshot.is_some() && (app.session.state.viewer.show_snapshot || f5)
 }
 
-/// Show Channel and exposure, then the display colour conversion (View ▸ Use Display Color
-/// Management / Simulate Output).
-fn transformed(img: &egui::ColorImage, ch: Channel, colorized: bool, stops: f32, dc: Option<vw::DisplayColor>) -> egui::ColorImage {
-    let mut px: Vec<[u8; 4]> = img.pixels.iter().map(|c| c.to_array()).collect();
-    if let Some(dc) = dc.filter(|_| matches!(ch, Channel::Rgb | Channel::RgbStraight)) {
-        dc.apply(&mut px);
+/// The viewer's display pass for frames encoded as `encoding`: Show Channel, exposure, the HDR
+/// step such frames still need, then the display colour conversion `dc` (View ▸ Use Display
+/// Color Management / Simulate Output).
+pub(crate) fn display_pass(app: &EffectcraftApp, encoding: vw::FrameEncoding, dc: Option<&vw::DisplayColor>) -> vw::DisplayPass {
+    let o = &app.session.state.viewer;
+    vw::DisplayPass::new(o.channel, o.colorized, o.exposure, encoding, dc)
+}
+
+/// How the project's 8-bit viewer frames are encoded (rendered with the HDR step).
+pub(crate) fn rgba8_encoding(app: &EffectcraftApp) -> vw::FrameEncoding {
+    vw::FrameEncoding::of(&app.session.project.settings, false)
+}
+
+/// A key of a display pass's parameters, for the texture caches.
+pub(crate) fn pass_key(pass: &vw::DisplayPass) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::display_gpu::uniform(pass).hash(&mut h);
+    if let Some(vw::PassColor::Lut(l)) = &pass.color {
+        (std::sync::Arc::as_ptr(l) as usize).hash(&mut h);
     }
-    vw::display_transform(&mut px, ch, colorized, stops);
+    h.finish()
+}
+
+/// The display pass on the CPU over an 8-bit frame.
+fn transformed(img: &egui::ColorImage, pass: &vw::DisplayPass) -> egui::ColorImage {
+    let mut px: Vec<[u8; 4]> = img.pixels.iter().map(|c| c.to_array()).collect();
+    pass.apply_rgba8(&mut px);
     egui::ColorImage::new(img.size, px.into_iter().map(|a| Color32::from_rgba_premultiplied(a[0], a[1], a[2], a[3])).collect())
 }
 
@@ -362,9 +389,60 @@ pub(crate) fn display_key(app: &EffectcraftApp, has_conversion: bool) -> String 
         + &format!("{:?}{:?}{}", app.session.project.settings.working_space, app.session.project.settings.output_space, opts.display_color_management)
 }
 
+/// Draw `src` through `pass` into `rect`: the display pass on egui-wgpu's device (one texture per
+/// slot, with mips), else on the CPU into a texture averaged down for the magnification (#417).
+fn draw_through_pass(
+    app: &mut EffectcraftApp,
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    snapshot: bool,
+    src: crate::display_gpu::Source,
+    pass: &vw::DisplayPass,
+    rect: Rect,
+) {
+    let smooth = app.session.prefs.viewer_zoom_smooth();
+    if let Some(gpu) = app.display_gpu()
+        && let Some(rs) = &app.window_wgpu
+    {
+        let bake = if snapshot { &mut app.snapshot_bake } else { &mut app.viewer_bake };
+        if let Some(id) = bake.show(rs, &gpu, &src, pass, smooth) {
+            painter.image(id, rect, bake.uv(), Color32::WHITE);
+            return;
+        }
+    }
+    let size = src.size();
+    let minify = super::viewer::minify_factor(smooth, size[0] as f64, (rect.width() * ctx.pixels_per_point()) as f64);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let ptr = match &src {
+            crate::display_gpu::Source::F16(f) => std::sync::Arc::as_ptr(f) as usize,
+            crate::display_gpu::Source::Rgba8(c) => std::sync::Arc::as_ptr(c) as usize,
+        };
+        (ptr, pass_key(pass), minify).hash(&mut h);
+        h.finish()
+    };
+    let id = egui::Id::unique(if snapshot { "viewer-snapshot-tex" } else { "viewer-display-tex" });
+    let tex = match ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)) {
+        Some((k, tex)) if k == key => tex,
+        _ => {
+            let img = match &src {
+                crate::display_gpu::Source::F16(f) => f.to_color_image(pass),
+                crate::display_gpu::Source::Rgba8(c) => transformed(c, pass),
+            };
+            let img = crate::frames::fit_texture_by(img, crate::frames::max_texture_side(ctx), minify);
+            let tex = ctx.load_texture(if snapshot { "viewer-snapshot" } else { "viewer-display" }, img, super::viewer::zoom_texture_options(smooth));
+            ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
+            tex
+        }
+    };
+    painter.image(tex.id(), rect, fitted_uv(ctx, size, minify), Color32::WHITE);
+}
+
 /// Draw the frame into `comp_rect`: the rendered frame (covering the region of interest when one
-/// is set), or the snapshot while Show Snapshot is on / F5 is held, through Show Channel and the
-/// exposure. Fast Previews ▸ Wireframe draws layer outlines instead.
+/// is set), or the snapshot while Show Snapshot is on / F5 is held, through the display pass (Show
+/// Channel, exposure, the HDR step of 32 bpc frames, display colour). Fast Previews ▸ Wireframe
+/// draws layer outlines instead.
 pub(crate) fn draw_frame(
     app: &mut EffectcraftApp,
     ctx: &egui::Context,
@@ -374,6 +452,7 @@ pub(crate) fn draw_frame(
     ectx: &EvalCtx,
 ) -> Option<crate::viewer_cadence::Paint> {
     use crate::viewer_cadence::Paint;
+    clear_sample_source(ctx);
     if ctx.input(|i| i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true)) || !painter.clip_rect().intersects(comp_rect) {
         return None;
     }
@@ -401,45 +480,65 @@ pub(crate) fn draw_frame(
         }
         return Some(Paint::Wireframe);
     }
+    // The snapshot went (Purge, a new one): its half floats and texture go too.
+    if app
+        .snapshot_f16
+        .as_ref()
+        .is_some_and(|(img, _)| app.session.snapshot.as_ref().is_none_or(|s| !std::ptr::eq(img.as_ptr(), std::sync::Arc::as_ptr(&s.image))))
+    {
+        app.snapshot_f16 = None;
+        app.snapshot_bake.free(app.window_wgpu.as_ref());
+    }
     let dc = vw::DisplayColor::of(&app.session);
-    let dc_key = display_key(app, dc.is_some());
-    let plain = opts.channel == Channel::Rgb && opts.exposure == 0.0 && dc.is_none();
+    let region = shown_region(ctx, [ectx.comp.width as f32, ectx.comp.height as f32]);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     if snap {
         let Some(s) = app.session.snapshot.clone() else { return Some(Paint::Missing) };
-        let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (std::sync::Arc::as_ptr(&s.image) as usize, opts.channel.id(), opts.colorized, opts.exposure.to_bits(), &dc_key).hash(&mut h);
-            h.finish()
-        };
-        let id = egui::Id::unique("viewer-snapshot-tex");
-        let tex = match ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)) {
-            Some((k, tex)) if k == key => tex,
-            _ => {
-                let img = crate::frames::to_color_image(&s.image);
-                let img = if plain { img } else { transformed(&img, opts.channel, opts.colorized, opts.exposure, dc) };
-                let opts = super::viewer::zoom_texture_options(app.session.prefs.viewer_zoom_smooth());
-                let tex = crate::frames::load_fitted(ctx, "viewer-snapshot", img, opts);
-                ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
-                tex
+        let pass = display_pass(app, s.encoding, dc.as_ref());
+        // The snapshot in half floats, made once (it holds the render's full range).
+        let f = match &app.snapshot_f16 {
+            Some((_, f)) => f.clone(),
+            None => {
+                let f = std::sync::Arc::new(crate::frames::F16Frame::from_image(&s.image, s.encoding));
+                app.snapshot_f16 = Some((std::sync::Arc::downgrade(&s.image), f.clone()));
+                f
             }
         };
-        painter.image(tex.id(), comp_rect, uv, Color32::WHITE);
+        draw_through_pass(app, ctx, painter, true, crate::display_gpu::Source::F16(f), &pass, comp_rect);
+        note_sample_source(ctx, SampleSource::Snapshot(s.image.clone()), [0.0, 0.0, ectx.comp.width as f64, ectx.comp.height as f64], Some(pass));
         painter.text(comp_rect.left_top() + vec2(6.0, 6.0), Align2::LEFT_TOP, crate::i18n::tr("Snapshot"), Tokens::ui(11.0), SNAP_COLOR);
         return Some(Paint::Snapshot);
     }
-    // A GPU frame: drawn straight from its texture; Show Channel / exposure
+    let zoom = comp_rect.width() as f64 / ectx.comp.width.max(1) as f64;
+    let roi_rect = || match texture_roi(ctx) {
+        Some([x, y, w, h]) => Rect::from_min_size(comp_rect.min + vec2((x * zoom) as f32, (y * zoom) as f32), vec2((w * zoom) as f32, (h * zoom) as f32)),
+        None => comp_rect,
+    };
+    // A half-float frame (32 bpc): always through the display pass, which applies the HDR step
+    // after the exposure.
+    if let Some(f) = app.viewer_f16.clone() {
+        let Some((_, key)) = app.viewer_shown.filter(|(_, key)| key.comp == cid.0) else { return Some(Paint::Missing) };
+        let pass = display_pass(app, f.encoding, dc.as_ref());
+        draw_through_pass(app, ctx, painter, false, crate::display_gpu::Source::F16(f.clone()), &pass, roi_rect());
+        note_sample_source(ctx, SampleSource::F16(f), region, Some(pass));
+        return Some(Paint::Frame { key, native: false });
+    }
+    let pass = display_pass(app, rgba8_encoding(app), dc.as_ref());
+    let plain = pass.is_identity();
+    // A GPU frame (the web viewer): drawn straight from its texture; Show Channel / exposure
     // read it back first (asynchronously in the browser: from the next frame on).
-    let painted_key = app.viewer_shown.map(|(_, key)| key);
-    let gpu = matches!((&app.viewer_shown, &app.viewer_native), (Some(s), Some(n)) if s.0 == n.0 && s.1 == n.1 && n.1.comp == cid.0);
+    let painted_key = app.viewer_shown.filter(|(_, key)| key.comp == cid.0).map(|(_, key)| key);
+    let gpu = matches!((&app.viewer_shown, &app.viewer_native), (Some(s), Some(n)) if s.0 == Some(n.0) && s.1 == n.1 && n.1.comp == cid.0);
     let rect = if gpu {
-        let Some(id) = app.viewer_shown.map(|s| s.0) else { return Some(Paint::Missing) };
+        let Some(id) = app.viewer_shown.and_then(|s| s.0) else { return Some(Paint::Missing) };
         if plain || app.viewer_pixels().is_none() {
             if !plain {
                 ctx.request_repaint();
             }
             painter.image(id, comp_rect, uv, Color32::WHITE);
+            if let Some(key) = painted_key {
+                note_sample_source(ctx, SampleSource::Gpu(key), region, None);
+            }
             return Some(painted_key.map_or(Paint::Missing, |key| Paint::Frame { key, native: true }));
         }
         comp_rect
@@ -448,41 +547,90 @@ pub(crate) fn draw_frame(
         if k.comp != cid.0 {
             return Some(Paint::Missing);
         }
-        let zoom = comp_rect.width() as f64 / ectx.comp.width.max(1) as f64;
-        let rect = match texture_roi(ctx) {
-            Some([x, y, w, h]) => Rect::from_min_size(comp_rect.min + vec2((x * zoom) as f32, (y * zoom) as f32), vec2((w * zoom) as f32, (h * zoom) as f32)),
-            None => comp_rect,
-        };
+        let rect = roi_rect();
         if plain {
             let uv = app.viewer_image.as_ref().map_or(uv, |src| fitted_uv(ctx, src.size, minify));
             painter.image(tex.id(), rect, uv, Color32::WHITE);
+            if let Some(image) = app.viewer_image.clone() {
+                note_sample_source(ctx, SampleSource::Cpu(image), region, None);
+            }
             return Some(Paint::Frame { key: k, native: false });
         }
         rect
     };
     let Some(src) = app.viewer_image.clone() else { return Some(Paint::Missing) };
-    let smooth = app.session.prefs.viewer_zoom_smooth();
-    // Averaged down for the magnification, as the frame's own texture is (#417).
-    let minify = super::viewer::minify_factor(smooth, src.size[0] as f64, (rect.width() * ctx.pixels_per_point()) as f64);
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (std::sync::Arc::as_ptr(&src) as usize, opts.channel.id(), opts.colorized, opts.exposure.to_bits(), &dc_key, minify).hash(&mut h);
-        h.finish()
-    };
-    let id = egui::Id::unique("viewer-display-tex");
-    let tex = match ctx.data(|d| d.get_temp::<(u64, egui::TextureHandle)>(id)) {
-        Some((k, tex)) if k == key => tex,
-        _ => {
-            let img =
-                crate::frames::fit_texture_by(transformed(&src, opts.channel, opts.colorized, opts.exposure, dc), crate::frames::max_texture_side(ctx), minify);
-            let tex = ctx.load_texture("viewer-display", img, super::viewer::zoom_texture_options(smooth));
-            ctx.data_mut(|d| d.insert_temp(id, (key, tex.clone())));
-            tex
+    draw_through_pass(app, ctx, painter, false, crate::display_gpu::Source::Rgba8(src.clone()), &pass, rect);
+    note_sample_source(ctx, SampleSource::Cpu(src), region, Some(pass));
+    Some(painted_key.map_or(Paint::Missing, |key| Paint::Frame { key, native: false }))
+}
+
+#[derive(Clone)]
+enum SampleSource {
+    Cpu(std::sync::Arc<egui::ColorImage>),
+    F16(std::sync::Arc<crate::frames::F16Frame>),
+    Gpu(crate::frames::FrameKey),
+    Snapshot(std::sync::Arc<effectcraft_engine::render::Image>),
+}
+
+#[derive(Clone)]
+struct DisplayedSample {
+    pass: u64,
+    source: SampleSource,
+    region: [f64; 4],
+    display: Option<vw::DisplayPass>,
+}
+
+fn sample_source_id() -> egui::Id {
+    egui::Id::unique("viewer-displayed-sample-source")
+}
+
+pub(crate) fn clear_sample_source(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<DisplayedSample>(sample_source_id()));
+}
+
+fn note_sample_source(ctx: &egui::Context, source: SampleSource, region: [f64; 4], display: Option<vw::DisplayPass>) {
+    let sample = DisplayedSample { pass: ctx.cumulative_pass_nr(), source, region, display };
+    ctx.data_mut(|data| data.insert_temp(sample_source_id(), sample));
+}
+
+/// Sample only a frame actually drawn this pass, with that draw's display pass (channel,
+/// exposure, HDR step and display conversion). Hidden and wireframe views deliberately have no
+/// sample source.
+pub(crate) fn sample_displayed(app: &EffectcraftApp, ctx: &egui::Context, point: [f64; 2]) -> Option<[f32; 4]> {
+    let sample = ctx.data(|data| data.get_temp::<DisplayedSample>(sample_source_id()))?;
+    if sample.pass != ctx.cumulative_pass_nr() {
+        return None;
+    }
+    let rgba8 = |c: Color32| c.to_array().map(|v| v as f32 / 255.0);
+    // The frame's premultiplied pixel.
+    let raw: [f32; 4] = match sample.source {
+        SampleSource::Cpu(image) => rgba8(super::fx_widgets::frame_pixel(&image, sample.region, point)?),
+        SampleSource::F16(f) => f.pixel(super::fx_widgets::frame_pixel_index(f.size(), sample.region, point)?)?,
+        SampleSource::Gpu(key) => {
+            if app.viewer_shown.map(|(_, shown)| shown) != Some(key) {
+                return None;
+            }
+            rgba8(super::fx_widgets::frame_pixel(app.viewer_image.as_ref()?, sample.region, point)?)
+        }
+        SampleSource::Snapshot(image) => {
+            let index = super::fx_widgets::frame_pixel_index([image.width as usize, image.height as usize], sample.region, point)?;
+            *image.data.get(index)?
         }
     };
-    painter.image(tex.id(), rect, fitted_uv(ctx, src.size, minify), Color32::WHITE);
-    Some(painted_key.map_or(Paint::Missing, |key| Paint::Frame { key, native: false }))
+    let shown = match &sample.display {
+        Some(pass) => pass.pixel(raw),
+        None => crate::frames::display_pixel(raw).to_array(),
+    };
+    Some(sample_straight_rgba(shown))
+}
+
+fn sample_straight_rgba([r, g, b, a]: [u8; 4]) -> [f32; 4] {
+    let a = a as f32 / 255.0;
+    if a == 0.0 {
+        return [0.0; 4];
+    }
+    let unpremultiply = |c: u8| ((c as f32 / 255.0) / a).min(1.0);
+    [unpremultiply(r), unpremultiply(g), unpremultiply(b), a]
 }
 
 /// The texture coordinates of a frame of `size` in its texture, fitted with at least `minify`
@@ -602,8 +750,8 @@ pub(crate) fn resolution_label(res: Resolution, scale: f64) -> String {
 }
 
 /// The Composition panel's bottom bar, in After Effects 2026 order: magnification, resolution,
-/// transparency grid, mask and shape path visibility, region of interest, grid and guide
-/// options, show channel, reset exposure, exposure, take / show snapshot, Fast Previews, the 3D
+/// Fast Previews, transparency grid, mask and shape path visibility, region of interest, grid and
+/// guide options, show channel, reset exposure, exposure, take / show snapshot, the 3D
 /// renderer and view, and the current time.
 pub(crate) fn bottom_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, zoom: f32, time: Tick, comp: &Comp) {
     let t = app.tokens;
@@ -654,10 +802,11 @@ fn exposure_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, er: Rect, stops: 
     }
 }
 
-/// Lay out the viewer's control row from `bar.min.x`: magnification, resolution, transparency, mask, ROI, grid/guide,
-/// channel/colour management, exposure, snapshot, fast previews, 3D renderer/view and Extended Viewer, timecode and render-time
-/// indicators, running commands or toggling viewer UI state. Returns the width the row
-/// occupies, at least `bar.width()`, for the horizontal scroll area.
+/// Lay out the viewer's control row from `bar.min.x`: magnification, resolution, Fast Previews,
+/// transparency, mask, ROI, grid/guide, channel/colour management, exposure, snapshot, 3D
+/// renderer/view and Extended Viewer, timecode and render-time indicators, running commands or
+/// toggling viewer UI state. Returns the width the row occupies, at least `bar.width()`, for the
+/// horizontal scroll area.
 fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, zoom: f32, time: Tick, comp: &Comp) -> f32 {
     let t = app.tokens;
     let p = ui.painter().clone();
@@ -712,6 +861,16 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         *x += 24.0;
         (resp.clicked(), r)
     };
+    // Fast Previews.
+    let fp = app.session.state.viewer.fast_previews;
+    let (clicked, fr) = tog(ui, &mut app.auto, &mut x, Icon::Sparkle, fp != FastPreviews::Off || app.ui.viewer.fast_preview, "fastPreviews", "Fast Previews");
+    if clicked {
+        toggle_popup(ui, "vw-fast-pop");
+    }
+    let items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
+    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
+        let _ = app.session.execute("view.fastPreviewMode", json!({"mode": FastPreviews::ALL[i].id()}));
+    }
     if tog(ui, &mut app.auto, &mut x, Icon::Checker, app.ui.viewer.transparency_grid, "transparency", "Toggle Transparency Grid").0 {
         app.ui.viewer.transparency_grid = !app.ui.viewer.transparency_grid;
     }
@@ -794,16 +953,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     if app.session.snapshot.is_some() && held != app.session.state.viewer.show_snapshot {
         let _ = app.session.execute("view.showSnapshot", json!({"value": held}));
     }
-    // Fast Previews.
-    let fp = vo.fast_previews;
-    let (clicked, fr) = tog(ui, &mut app.auto, &mut x, Icon::Sparkle, fp != FastPreviews::Off || app.ui.viewer.fast_preview, "fastPreviews", "Fast Previews");
-    if clicked {
-        toggle_popup(ui, "vw-fast-pop");
-    }
-    let items: Vec<(String, bool)> = FastPreviews::ALL.iter().map(|m| (m.label().to_string(), fp == *m)).collect();
-    if let Some(i) = popup(app, ui, "vw-fast-pop", fr, &items, "fastPreviewsItem") {
-        let _ = app.session.execute("view.fastPreviewMode", json!({"mode": FastPreviews::ALL[i].id()}));
-    }
     x += 4.0;
     // 3D renderer + view.
     if comp.has_3d() {
@@ -828,13 +977,13 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         let cid = app.session.active_comp_id();
         let cur = cid.and_then(|c| app.session.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default();
         let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
-        let response = widgets::dropdown(ui, r, cur.label(), &t, egui::Id::unique("vw-cam"));
+        let response = widgets::dropdown(ui, r, crate::panels::viewer::view3d_label(cur), &t, egui::Id::unique("vw-cam"));
         if response.clicked() {
             toggle_popup(ui, "vw-cam-pop");
         }
         app.auto.add_response("viewer.view3d", &response, "3D View");
         use effectcraft_engine::render::three_d::View3D;
-        let items: Vec<(String, bool)> = View3D::ALL.iter().map(|v| (v.label().to_string(), *v == cur)).collect();
+        let items: Vec<(String, bool)> = View3D::ALL.iter().map(|v| (crate::panels::viewer::view3d_label(*v).to_string(), *v == cur)).collect();
         if let Some(i) = popup(app, ui, "vw-cam-pop", r, &items, "view3dItem") {
             let _ = app.session.execute("view.set3DView", json!({"view": View3D::ALL[i].id()}));
         }
@@ -858,6 +1007,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     }
     app.auto.add_response("viewer.timecode", &resp, "Current time");
     crate::panels::toggle_time_display(app, &resp);
+    go_to_time_on_click(app, &resp);
     // Right: render time.
     let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
     if tr.max.x + 50.0 < bar.max.x {
@@ -866,9 +1016,24 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     (tr.right() + 8.0 - bar.left()).max(bar.width())
 }
 
+/// A plain click on the time display opens Go to Time, as it does in After Effects; Ctrl/Cmd+click
+/// is [`crate::panels::toggle_time_display`] (#3373).
+fn go_to_time_on_click(app: &mut EffectcraftApp, resp: &egui::Response) {
+    if resp.clicked() && !resp.ctx.input(|i| i.modifiers.command) {
+        crate::panels::forms::open_form(app, "time.set", &json!({}));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampled_display_pixel_needs_no_image_allocation() {
+        assert_eq!(sample_straight_rgba([255, 255, 255, 0]), [0.0; 4]);
+        assert_eq!(sample_straight_rgba([64, 32, 128, 128]), [0.5, 0.25, 1.0, 128.0 / 255.0]);
+        assert_eq!(sample_straight_rgba([255, 0, 0, 128]), [1.0, 0.0, 0.0, 128.0 / 255.0]);
+    }
 
     #[test]
     fn bar_labels_match_after_effects() {

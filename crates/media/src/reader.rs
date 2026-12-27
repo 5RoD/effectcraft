@@ -9,6 +9,7 @@ use std::sync::Arc;
 #[cfg(not(any(unix, windows)))]
 use std::sync::Mutex;
 
+use effectcraft_render::reads::FileStamp;
 use filmcraft_media::{ByteReader, SharedReader, SharedSource};
 
 use crate::{MediaError, Result};
@@ -18,21 +19,24 @@ use crate::{MediaError, Result};
 const MAX_BUFFERED_BYTES: u64 = 512 << 20;
 const MAX_READ_BYTES: usize = 64 << 20;
 
-struct FileReader {
+pub(crate) struct FileReader {
     #[cfg(any(unix, windows))]
     file: File,
     #[cfg(not(any(unix, windows)))]
     file: Mutex<File>,
     path: PathBuf,
     len: u64,
+    stamp: FileStamp,
 }
 
 impl FileReader {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let metadata = std::fs::metadata(path).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
         if !metadata.is_file() {
             return Err(MediaError::Unsupported(format!("{}: media input must be a regular file", path.display())));
         }
+        #[cfg(test)]
+        crate::count_open(path);
         let file = File::open(path).map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
         let metadata = file.metadata().map_err(|e| MediaError::Io(format!("{}: {e}", path.display())))?;
         if !metadata.is_file() {
@@ -45,7 +49,32 @@ impl FileReader {
             file: Mutex::new(file),
             path: path.to_path_buf(),
             len: metadata.len(),
+            stamp: FileStamp::of_metadata(&metadata),
         })
+    }
+
+    pub(crate) fn stamp(&self) -> FileStamp {
+        self.stamp
+    }
+
+    /// Open the decoder on this handle; a declined format stays on the same handle for fallback.
+    pub(crate) fn open_source(self: &Arc<Self>, probing: bool) -> Result<Option<SharedSource>> {
+        let name = self.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| self.path.to_string_lossy());
+        let opened = open_reader(&name, self.clone(), probing)?;
+        self.check_length()?;
+        Ok(opened)
+    }
+
+    pub(crate) fn movie_header(&self) -> Option<Vec<u8>> {
+        let bytes = movie_header_from(self)?;
+        self.check_length().ok()?;
+        Some(bytes)
+    }
+
+    pub(crate) fn read_bounded(&self) -> Result<Vec<u8>> {
+        let bytes = buffer_reader(&self.path.to_string_lossy(), self, MAX_BUFFERED_BYTES)?;
+        self.check_length()?;
+        Ok(bytes)
     }
 
     fn check_length(&self) -> Result<()> {
@@ -53,9 +82,12 @@ impl FileReader {
         let file = &self.file;
         #[cfg(not(any(unix, windows)))]
         let file = self.file.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let len = file.metadata().map_err(|e| MediaError::Io(format!("{}: {e}", self.path.display())))?.len();
-        if len != self.len {
-            return Err(MediaError::Io(format!("{}: file size changed while reading; retry after the recording finishes", self.path.display())));
+        let current = file.metadata().map_err(|e| MediaError::Io(format!("{}: {e}", self.path.display())))?;
+        if self.stamp != FileStamp::of_metadata(&current) {
+            return Err(MediaError::Io(format!(
+                "{}: file size changed or the file was modified while reading; retry after the recording finishes",
+                self.path.display()
+            )));
         }
         Ok(())
     }
@@ -110,11 +142,14 @@ impl ByteReader for FileReader {
 
 /// Ask streaming openers directly. A declined format returns `None`; an accepted format
 /// that fails returns its error and must never fall back to a whole-file read.
-fn open_reader(name: &str, reader: SharedReader) -> Result<Option<SharedSource>> {
+fn open_reader(name: &str, reader: SharedReader, probing: bool) -> Result<Option<SharedSource>> {
     let mut head = [0u8; 4096];
     let len = usize::try_from(reader.len().min(head.len() as u64)).map_err(|e| MediaError::Io(format!("{name}: {e}")))?;
     let head = head.get_mut(..len).ok_or_else(|| MediaError::Io(format!("{name}: invalid media header length")))?;
     reader.read_at(0, head).map_err(|e| MediaError::Io(format!("{name}: {e}")))?;
+    if probing && (crate::layered::sniff(name, head) || image::guess_format(head).is_ok()) {
+        return Ok(None);
+    }
     for opener in filmcraft_codecs::reader_openers() {
         if let Some(opened) = opener(name, head, &reader) {
             return opened.map(Some).map_err(MediaError::from);
@@ -123,23 +158,23 @@ fn open_reader(name: &str, reader: SharedReader) -> Result<Option<SharedSource>>
     Ok(None)
 }
 
-pub(crate) fn open_container(path: &Path) -> Result<Option<SharedSource>> {
+/// Probe stills and model files in their own readers, before trying movie containers.
+pub(crate) fn probe_container(path: &Path) -> Result<Option<(SharedSource, Arc<FileReader>)>> {
+    let ext = crate::ext_of(path);
+    if crate::STILL_EXTENSIONS.contains(&ext.as_str()) || crate::MODEL_EXTENSIONS.contains(&ext.as_str()) {
+        return Ok(None);
+    }
     let reader = Arc::new(FileReader::open(path)?);
-    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| path.to_string_lossy());
-    let opened = open_reader(&name, reader.clone())?;
-    reader.check_length()?;
-    Ok(opened)
+    let source = reader.open_source(true)?;
+    Ok(source.map(|source| (source, reader)))
 }
 
-/// Optional ISO-BMFF metadata for rate correction. Samples stay on disk; all copied header
-/// boxes together share the same 64 MiB budget as a single positional read.
+#[cfg(test)]
 pub(crate) fn movie_header(path: &Path) -> Option<Vec<u8>> {
-    let reader = FileReader::open(path).ok()?;
-    let header = movie_header_from(&reader)?;
-    reader.check_length().ok()?;
-    Some(header)
+    FileReader::open(path).ok()?.movie_header()
 }
 
+/// Read only the leading ftyp and the moov without buffering samples, sharing one aggregate cap.
 fn movie_header_from(reader: &dyn ByteReader) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut offset = 0u64;
@@ -204,10 +239,7 @@ fn buffer_reader(name: &str, reader: &dyn ByteReader, limit: u64) -> Result<Vec<
 }
 
 pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let reader = FileReader::open(path)?;
-    let bytes = buffer_reader(&path.to_string_lossy(), &reader, MAX_BUFFERED_BYTES)?;
-    reader.check_length()?;
-    Ok(bytes)
+    FileReader::open(path)?.read_bounded()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -217,7 +249,7 @@ pub(crate) mod tests {
     use std::io::Cursor;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use filmcraft_isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+    use craft_media::isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
     struct TempFile(PathBuf);
 
@@ -239,16 +271,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn movie() -> Vec<u8> {
-        let mut config = filmcraft_h264enc::EncoderConfig::new(16, 16, 120, 1);
-        config.format = filmcraft_h264enc::PacketFormat::LengthPrefixed;
+        let mut config = craft_video::h264::EncoderConfig::new(16, 16, 120, 1);
+        config.format = craft_video::h264::PacketFormat::LengthPrefixed;
         config.aud = false;
-        let mut encoder = filmcraft_h264enc::Encoder::new(config).unwrap();
+        let mut encoder = craft_video::h264::Encoder::new(config).unwrap();
         let entry = SampleEntry::avc(AvcConfig::parse(&encoder.avcc()).unwrap(), 16, 16);
         let mut writer = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
         let track = writer.add_track(TrackConfig::new(entry, 120)).unwrap();
         for index in 0..3 {
             let y = vec![40 + index * 60; 256];
-            let frame = filmcraft_h264enc::YuvFrame { y: &y, u: &[100; 64], v: &[170; 64], y_stride: 16, uv_stride: 8 };
+            let frame = craft_video::h264::YuvFrame { y: &y, u: &[100; 64], v: &[170; 64], y_stride: 16, uv_stride: 8 };
             for packet in encoder.try_encode(&frame, i64::from(index)).unwrap() {
                 writer
                     .write_sample(
@@ -323,7 +355,7 @@ pub(crate) mod tests {
         let header = movie_header_from(&reader).unwrap();
         assert!(header.len() < 32 << 10);
         assert!(reader.bytes_read.load(Ordering::Relaxed) < 32 << 10);
-        let parsed = filmcraft_isobmff::open(&header).unwrap();
+        let parsed = craft_media::isobmff::open(&header).unwrap();
         assert_eq!(parsed.tracks.len(), 1);
         assert_eq!(parsed.tracks[0].samples.len(), 3);
         let file = TempFile::new("mp4", &bytes);
@@ -366,7 +398,7 @@ pub(crate) mod tests {
         before.extend_from_slice(b"free");
         before.extend_from_slice(&(moov_at - at as u64).to_be_bytes());
         let reader = Arc::new(SparseMovie { before, moov: bytes[at..].to_vec(), moov_at, bytes_read: AtomicU64::new(0) });
-        let streaming = open_reader("large.mp4", reader.clone()).unwrap().unwrap();
+        let streaming = open_reader("large.mp4", reader.clone(), false).unwrap().unwrap();
         let original = filmcraft_codecs::open_bytes("small.mp4", bytes.clone().into()).unwrap();
         let before_frames = reader.bytes_read.load(Ordering::Relaxed);
         assert!(before_frames < 32 << 10, "opening never visits the large free region");
@@ -457,7 +489,7 @@ pub(crate) mod tests {
     #[test]
     fn a_bad_accepted_container_keeps_its_error_and_can_be_repaired() {
         let file = TempFile::new("mp4", &[0, 0, 0, 24, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm']);
-        assert!(open_container(&file.0).is_err());
+        assert!(Arc::new(FileReader::open(&file.0).unwrap()).open_source(false).is_err());
         let pool = crate::MediaPool::new();
         let footage = effectcraft_project::Footage {
             path: file.0.to_string_lossy().into_owned(),

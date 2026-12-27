@@ -41,28 +41,36 @@ impl EffectcraftApp {
             plan: Some(plan),
             caching: plan.cache_first && plan.video,
             res: preset.resolution.factor(preset.custom_resolution),
+            adaptive: None,
             overlays: preset.include_overlays,
             layer_controls: preset.include_layer_controls,
             restore_max,
             audio_frame: (!plan.video).then_some(plan.first),
             audio_held: false,
+            silent_project: None,
+            starting: false,
+            starting_since: now,
+            first_cached: None,
             shown_at: Default::default(),
+            pace: 0.0,
+            pace_acc: None,
+            paced_at: None,
         };
         if !self.playback.caching {
             if plan.video {
-                self.playback.audio_held = self.audio_plays();
+                let audible = self.audio_plays();
+                self.playback.audio_held = audible;
+                self.playback.starting = audible;
             } else {
                 self.start_audio(fr.tick_of(plan.first));
             }
         }
     }
 
-    /// The preview includes audio at the comp's frame rate and the comp has something audible.
-    fn audio_plays(&self) -> bool {
+    /// The preview includes audio and the comp has something audible.
+    pub(super) fn audio_plays(&self) -> bool {
         let (Some(pl), Some(cid)) = (self.playback.plan, self.session.active_comp_id()) else { return false };
-        let Some(c) = self.session.project.comp(cid) else { return false };
-        // A preview at another frame rate plays slower or faster than real time: silent.
-        pl.audio && (pl.fps - c.frame_rate.as_f64()).abs() <= 0.01 && effectcraft_engine::render::audio::comp_has_audio(&self.session.project, cid)
+        pl.audio && effectcraft_engine::render::audio::comp_has_audio(&self.session.project, cid)
     }
 
     /// Start audio preview from comp time `t` when [`Self::audio_plays`] and an output device
@@ -80,14 +88,15 @@ impl EffectcraftApp {
         let out = audio::AudioOutput::from_prefs(&self.session.prefs);
         let mix = self.session.prefs.audio.preview_sample_rate;
         let fr = c.frame_rate;
+        let timing = (t, fr.tick_of(pl.start), fr.tick_of(pl.end.saturating_add(1)));
+        let speed = pl.fps / fr.as_f64();
         #[cfg(not(target_arch = "wasm32"))]
         {
             let Some(factory) = self.hooks.audio_device.clone() else { return };
             let source = self.render_source();
             match audio::opening::Opening::new(factory, out, &self.session.project, cid, None, move |device| {
                 let feed = std::sync::Arc::new(audio::AudioFeed::suspended());
-                audio::AudioPlayback::start_with_feed(device, source, cid, (t, fr.tick_of(pl.start), fr.tick_of(pl.end + 1)), pl.looping, mix, feed)
-                    .map(audio::opening::Opened::Playback)
+                audio::AudioPlayback::start_with_feed(device, source, cid, timing, pl.looping, mix, speed, feed).map(audio::opening::Opened::Playback)
             }) {
                 Ok(opening) => self.audio_open = Some(opening),
                 Err(error) => {
@@ -99,7 +108,7 @@ impl EffectcraftApp {
         #[cfg(target_arch = "wasm32")]
         {
             let Some(dev) = self.hooks.audio_device.as_ref().and_then(|f| f(&out)) else { return };
-            match audio::AudioPlayback::start(dev, self.render_source(), cid, t, fr.tick_of(pl.start), fr.tick_of(pl.end + 1), pl.looping, mix) {
+            match audio::AudioPlayback::start_at_speed(dev, self.render_source(), cid, timing.0, timing.1, timing.2, pl.looping, mix, speed) {
                 Ok(a) => self.audio = Some(a),
                 Err(e) => log::warn!("audio preview: {e}"),
             }
@@ -166,6 +175,7 @@ impl EffectcraftApp {
             self.audio_open = None;
         }
         self.playback.caching = false;
+        self.playback.starting = false;
         if !was {
             return;
         }

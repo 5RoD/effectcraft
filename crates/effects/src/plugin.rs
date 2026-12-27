@@ -13,14 +13,23 @@
 //!
 //! The contract (stable within an API version):
 //! * pixels are premultiplied RGBA `f32` (0–1, may exceed 1 in 32 bpc projects), row-major,
-//!   in the layer's buffer, which may be scaled (preview resolution) and padded;
+//!   row 0 on top, in the layer's buffer, which may be scaled (preview resolution) and padded;
 //! * parameters are flattened to `f64`s in declaration order: slider / angle / checkbox (0 or 1)
 //!   / popup (0-based index) take one value, point two (**frame pixels**, already mapped to the
-//!   buffer), colour four (RGBA 0–1);
+//!   buffer), colour four (RGBA 0–1); API 2 adds point3 (x, y mapped like a point, z as is),
+//!   layer (one value: the layer id, -1 for none), and text / hidden strings, which take no
+//!   slot and are read with [`PluginParams::text`];
 //! * `time` is layer time in seconds; `scale` is the buffer's pixels per layer pixel (scale
 //!   pixel distances like blur radii by it);
 //! * rendering must be deterministic (same inputs, same output) and may run on several threads
 //!   at once.
+//!
+//! API 2 (native plug-ins) adds [`EffectPlugin::padding`] and [`EffectPlugin::render_v2`], which
+//! gets a [`PluginHost`] to read the effect's input or other layers at other times, and the extra
+//! parameter kinds. External effect helpers (`effectcraft-helper-host`) are built on it.
+//!
+//! The WebAssembly ABI is versioned separately ([`WASM_API_VERSION`]): ABI 1 is `ec_render`;
+//! ABI 2 adds `ec_render2`, which receives the layer's previous and next frames.
 
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -28,18 +37,29 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use serde::{Deserialize, Serialize};
 
-use crate::{Buf, CheckedRenderFn, EffectCtx, EffectSpec, ParamSpec};
+use crate::{Buf, CheckedRenderFn, EffectCtx, EffectSpec, ParamSpec, Params};
 
-/// The plug-in API version this build implements.
-pub const PLUGIN_API_VERSION: u32 = 1;
+/// The plug-in API version this build implements (manifests with API 1 or 2 are accepted).
+pub const PLUGIN_API_VERSION: u32 = 2;
+/// The newest WebAssembly ABI this build implements (a module's `ec_api_version`). ABI 1 is
+/// `ec_render`; ABI 2 adds `ec_render2` and the layer's neighbouring frames. This is separate
+/// from the plug-in API version: a module's manifest `api` stays 1 or 2.
+pub const WASM_API_VERSION: u32 = 2;
+/// The oldest WebAssembly ABI this build still loads.
+pub const MIN_WASM_API_VERSION: u32 = 1;
 
-/// The most plug-in effects one process can register.
-pub const MAX_PLUGINS: usize = 64;
+/// The most plug-in effects one process can register (commercial effect suites register a few hundred each).
+pub const MAX_PLUGINS: usize = 1024;
+
+/// The most transparent pixels a plug-in may ask [`EffectPlugin::padding`] to add per side.
+const MAX_PADDING: u32 = 4096;
 
 /// Per-frame limits at the plug-in boundary (including padded effect buffers).
 pub const MAX_PLUGIN_DIMENSION: u32 = 16_384;
 pub const MAX_PLUGIN_PIXELS: u64 = 32 * 1024 * 1024;
-pub const MAX_PLUGIN_PARAMS: usize = 256;
+pub const MAX_PLUGIN_PARAMS: usize = 1024;
+const MAX_V1_PARAMS: usize = 256;
+const MAX_TEXT_BYTES: usize = 64 << 20;
 
 /// A plug-in parameter's kind, default and range.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,6 +78,9 @@ pub enum PluginParamKind {
         slider_max: Option<f64>,
         #[serde(default = "two")]
         decimals: u8,
+        /// Whole numbers (API 2; integer parameters): shown with 0 decimals.
+        #[serde(default)]
+        integer: bool,
     },
     Angle {
         #[serde(default)]
@@ -83,6 +106,24 @@ pub enum PluginParamKind {
         #[serde(default = "white")]
         default: [f64; 4],
     },
+    /// API 2: a 3D point (x, y in frame pixels like [`PluginParamKind::Point`], z as is). The
+    /// default is in layer pixels (not fractions).
+    Point3 {
+        #[serde(default)]
+        default: [f64; 3],
+    },
+    /// API 2: another layer of the composition (flattens to its id, -1 for none).
+    Layer,
+    /// API 2: a string, shown as a text field; read with [`PluginParams::text`].
+    Text {
+        #[serde(default)]
+        default: String,
+    },
+    /// API 2: a string that is not shown (opaque plug-in data); read with [`PluginParams::text`].
+    Hidden {
+        #[serde(default)]
+        default: String,
+    },
 }
 
 fn hundred() -> f64 {
@@ -103,9 +144,20 @@ impl PluginParamKind {
     pub fn width(&self) -> usize {
         match self {
             PluginParamKind::Point { .. } => 2,
+            PluginParamKind::Point3 { .. } => 3,
             PluginParamKind::Color { .. } => 4,
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => 0,
             _ => 1,
         }
+    }
+    /// Whether the parameter holds a string (it flattens to no `f64`s but one entry of
+    /// [`PluginParams::texts`]).
+    pub fn is_text(&self) -> bool {
+        matches!(self, PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. })
+    }
+    /// Whether the kind needs plug-in API 2 (WebAssembly plug-ins can't carry it).
+    pub fn needs_v2(&self) -> bool {
+        matches!(self, PluginParamKind::Point3 { .. } | PluginParamKind::Layer | PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. })
     }
 }
 
@@ -115,6 +167,10 @@ pub struct PluginParam {
     /// Stable id (the property's match name; letters, digits, `_`).
     pub id: String,
     pub name: String,
+    /// API 2: the group / page path the parameter belongs to (`Advanced/Edges`). Hosts may
+    /// ignore it.
+    #[serde(default)]
+    pub group: String,
     #[serde(flatten)]
     pub kind: PluginParamKind,
 }
@@ -122,7 +178,7 @@ pub struct PluginParam {
 /// What a plug-in declares about itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PluginManifest {
-    /// The plug-in API version it was written for (must be [`PLUGIN_API_VERSION`]).
+    /// The plug-in API version it was written for (1, or 2 up to [`PLUGIN_API_VERSION`]).
     pub api: u32,
     /// Stable, reverse-domain effect id (`org.example.posterize`); `ec.` is reserved.
     pub id: String,
@@ -140,10 +196,15 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
+    fn param_limit(&self) -> usize {
+        if self.api >= 2 { MAX_PLUGIN_PARAMS } else { MAX_V1_PARAMS }
+    }
+
     /// Check the manifest against this API version.
     pub fn validate(&self) -> Result<(), String> {
-        if self.api != PLUGIN_API_VERSION {
-            return Err(format!("plug-in `{}` targets plug-in API {} but this build implements API {PLUGIN_API_VERSION}", self.id, self.api));
+        let max_params = self.param_limit();
+        if !(1..=PLUGIN_API_VERSION).contains(&self.api) {
+            return Err(format!("plug-in `{}` targets plug-in API {} but this build implements API 1 to {PLUGIN_API_VERSION}", self.id, self.api));
         }
         let ok_id = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
         if !ok_id(&self.id) || self.id.starts_with("ec.") {
@@ -152,10 +213,11 @@ impl PluginManifest {
         if self.name.trim().is_empty() || self.category.trim().is_empty() {
             return Err(format!("plug-in `{}` needs a name and a category", self.id));
         }
-        if self.params.len() > MAX_PLUGIN_PARAMS {
-            return Err(format!("plug-in `{}` has {} parameters (at most {MAX_PLUGIN_PARAMS})", self.id, self.params.len()));
+        if self.params.len() > max_params {
+            return Err(format!("plug-in `{}` has {} parameters (at most {max_params})", self.id, self.params.len()));
         }
         let mut seen = std::collections::HashSet::new();
+        let mut text_bytes = 0usize;
         for p in &self.params {
             if p.id.is_empty() || !p.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || !seen.insert(p.id.as_str()) {
                 return Err(format!("plug-in `{}`: bad or duplicate parameter id `{}`", self.id, p.id));
@@ -164,6 +226,17 @@ impl PluginManifest {
                 && (options.is_empty() || *default as usize >= options.len())
             {
                 return Err(format!("plug-in `{}`: popup `{}` needs options and a default index in range", self.id, p.id));
+            }
+            if let PluginParamKind::Point3 { default } = &p.kind
+                && default.iter().any(|v| !v.is_finite())
+            {
+                return Err(format!("plug-in `{}`: point3 `{}` needs a finite default", self.id, p.id));
+            }
+            if let PluginParamKind::Text { default } | PluginParamKind::Hidden { default } = &p.kind {
+                text_bytes = text_bytes.saturating_add(default.len());
+                if text_bytes > MAX_TEXT_BYTES {
+                    return Err(format!("plug-in `{}`: text defaults exceed {MAX_TEXT_BYTES} bytes in total", self.id));
+                }
             }
             if let PluginParamKind::Slider { default, min, max, slider_min, slider_max, .. } = &p.kind {
                 let (lo, hi) = (slider_min.unwrap_or(*min), slider_max.unwrap_or(*max));
@@ -194,17 +267,122 @@ impl PluginManifest {
 pub struct PluginFrame<'a> {
     pub width: u32,
     pub height: u32,
-    /// Premultiplied RGBA, row-major, `width * height` pixels.
+    /// Premultiplied RGBA, row-major (row 0 = top), `width * height` pixels.
     pub pixels: &'a mut [[f32; 4]],
     /// Buffer pixels per layer pixel (preview resolution).
     pub scale: f64,
+    /// API 2: buffer-pixel position of layer pixel (0, 0) ([`Buf::offset`]; padding shifts it).
+    pub origin: [f64; 2],
+    /// API 2: the layer's bounds in layer pixels.
+    pub layer_size: [f64; 2],
+}
+
+/// An image the host hands an API 2 plug-in (the input at another time, or another layer).
+/// Same layout as [`PluginFrame`]: premultiplied RGBA, row 0 = top, `origin` = buffer pixels of
+/// layer pixel (0, 0) in this image.
+#[derive(Clone, Debug, Default)]
+pub struct PluginImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[f32; 4]>,
+    pub origin: [f64; 2],
+    pub scale: f64,
+}
+
+impl PluginImage {
+    fn from_buf(b: Buf) -> PluginImage {
+        PluginImage { width: b.img.width, height: b.img.height, pixels: b.img.data, origin: b.offset, scale: b.scale }
+    }
+
+    /// Consume this image, returning its pixels unchanged on a matching grid.
+    pub fn into_grid(self, width: u32, height: u32, origin: [f64; 2], scale: f64) -> Result<Vec<[f32; 4]>, String> {
+        let len = pixel_count(width, height)?;
+        if self.pixels.len() != pixel_count(self.width, self.height)? {
+            return Err("plug-in neighbour pixel storage does not match its dimensions".into());
+        }
+        if self.width == width && self.height == height && self.origin == origin && self.scale == scale {
+            return Ok(self.pixels);
+        }
+        let k = self.scale / scale;
+        if !k.is_finite() || k <= 0.0 || self.origin.iter().chain(&origin).any(|x| !x.is_finite()) {
+            return Err("invalid plug-in neighbour grid".into());
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).map_err(|e| format!("cannot reserve plug-in neighbour pixels: {e}"))?;
+        data.resize(len, [0.0; 4]);
+        let src = crate::Image { width: self.width, height: self.height, data: self.pixels };
+        let mut out = crate::Image { width, height, data };
+        use rayon::prelude::*;
+        out.rows_mut().for_each(|(y, row)| {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let lx = (x as f64 + 0.5 - origin[0]) * k + self.origin[0];
+                let ly = (y as f64 + 0.5 - origin[1]) * k + self.origin[1];
+                if lx > -0.5 && lx < f64::from(src.width) + 0.5 && ly > -0.5 && ly < f64::from(src.height) + 0.5 {
+                    *pixel = src.sample_bilinear(lx, ly);
+                }
+            }
+        });
+        Ok(out.data)
+    }
+}
+
+/// Services available during an API 2 render ([`EffectPlugin::render_v2`]).
+pub trait PluginHost {
+    /// This effect's input (its layer with masks and the effects above this one) at another
+    /// **layer time** in seconds, in its own extent (see [`PluginImage::origin`]; it is not
+    /// padded). `None` when unavailable (adjustment layers, no host).
+    fn input_at(&self, layer_time: f64) -> Option<PluginImage>;
+    /// The layer chosen in Layer parameter `param_id` at **layer time** `layer_time` (converted
+    /// to composition time), effects and masks applied, resampled into this layer's buffer
+    /// (same size, origin and scale as the frame, centred when the layers differ in size).
+    /// `None` when unset or unavailable.
+    fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage>;
+    /// All flattened parameter values (and texts) at another layer time.
+    fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)>;
+    /// Composition frame rate (30 when unknown).
+    fn frame_rate(&self) -> f64;
+    /// Layer time of the current render, seconds.
+    fn time(&self) -> f64;
+    /// A stable id of the applied effect instance: the same on every frame of one effect on one
+    /// layer, different for every layer and every application of the effect. Plug-ins that keep
+    /// state between frames pool their native instances by it. 0 when unknown.
+    fn instance_key(&self) -> u64 {
+        0
+    }
+    /// The layer's source time range in **layer time** seconds as (first, end): the first source
+    /// frame starts at `first` and the source ends at `end` (see [`crate::EffectEnv::layer_span`]).
+    /// `None` when the source has no duration or the host does not know it (retimers then
+    /// assume an unbounded range).
+    fn frame_range(&self) -> Option<(f64, f64)> {
+        None
+    }
+}
+
+/// The [`PluginHost::instance_key`] of the effect `ctx` renders: its instance seed (stable per
+/// effect instance), offset so it is never 0.
+pub fn ctx_instance_key(ctx: &EffectCtx) -> u64 {
+    (1u64 << 32) | u64::from(ctx.seed)
+}
+
+fn pixel_count(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 || width > MAX_PLUGIN_DIMENSION || height > MAX_PLUGIN_DIMENSION {
+        return Err(format!("plug-in frame dimensions must be 1..={MAX_PLUGIN_DIMENSION} pixels"));
+    }
+    let count = u64::from(width) * u64::from(height);
+    if count > MAX_PLUGIN_PIXELS {
+        return Err(format!("plug-in frame exceeds the {MAX_PLUGIN_PIXELS}-pixel limit"));
+    }
+    usize::try_from(count).map_err(|_| "plug-in frame exceeds the address space".into())
 }
 
 impl PluginFrame<'_> {
     /// Validate host inputs before a native call or WebAssembly transfer allocation.
     pub fn validate(&self, params: &PluginParams, time: f64) -> Result<(), String> {
         self.validate_geometry(time)?;
-        if params.manifest.params.len() > MAX_PLUGIN_PARAMS || params.flat.len() != params.manifest.flat_len() {
+        if params.manifest.params.len() > params.manifest.param_limit()
+            || params.flat.len() != params.manifest.flat_len()
+            || params.texts.len() != params.manifest.params.iter().filter(|p| p.kind.is_text()).count()
+        {
             return Err("plug-in flattened parameter count does not match its bounded manifest".into());
         }
         if let Some(index) = params.flat.iter().position(|value| !value.is_finite()) {
@@ -214,20 +392,14 @@ impl PluginFrame<'_> {
     }
 
     fn validate_geometry(&self, time: f64) -> Result<(), String> {
-        if self.width == 0 || self.height == 0 || self.width > MAX_PLUGIN_DIMENSION || self.height > MAX_PLUGIN_DIMENSION {
-            return Err(format!("plug-in frame dimensions must be 1..={MAX_PLUGIN_DIMENSION} pixels"));
-        }
-        let pixels = u64::from(self.width).checked_mul(u64::from(self.height)).ok_or("plug-in frame pixel count overflow")?;
-        if pixels > MAX_PLUGIN_PIXELS {
-            return Err(format!("plug-in frame exceeds the {MAX_PLUGIN_PIXELS}-pixel limit"));
-        }
-        let count = usize::try_from(pixels).map_err(|_| "plug-in frame exceeds the address space")?;
-        let bytes = count.checked_mul(std::mem::size_of::<[f32; 4]>()).ok_or("plug-in frame byte capacity overflow")?;
-        if bytes > isize::MAX as usize || self.pixels.len() != count {
+        if self.pixels.len() != pixel_count(self.width, self.height)? {
             return Err("plug-in frame pixel storage does not match its dimensions".into());
         }
         if !self.scale.is_finite() || self.scale <= 0.0 || !time.is_finite() {
             return Err("plug-in scale must be finite and positive; time must be finite".into());
+        }
+        if self.origin.iter().any(|x| !x.is_finite()) || self.layer_size.iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return Err("plug-in origin and layer bounds must be finite".into());
         }
         Ok(())
     }
@@ -237,6 +409,8 @@ impl PluginFrame<'_> {
 pub struct PluginParams<'a> {
     pub manifest: &'a PluginManifest,
     pub flat: &'a [f64],
+    /// One string per text / hidden parameter, in declaration order.
+    pub texts: &'a [String],
 }
 
 impl PluginParams<'_> {
@@ -263,8 +437,29 @@ impl PluginParams<'_> {
     pub fn point(&self, id: &str) -> [f64; 2] {
         self.slot(id).and_then(|s| Some([*s.first()?, *s.get(1)?])).unwrap_or([0.0; 2])
     }
+    /// 3D point: x, y in frame pixels, z as is.
+    pub fn point3(&self, id: &str) -> [f64; 3] {
+        self.slot(id).and_then(|s| Some([*s.first()?, *s.get(1)?, *s.get(2)?])).unwrap_or([0.0; 3])
+    }
     pub fn color(&self, id: &str) -> [f64; 4] {
         self.slot(id).and_then(|s| Some([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?])).unwrap_or([1.0; 4])
+    }
+    /// The layer chosen in a layer parameter.
+    pub fn layer(&self, id: &str) -> Option<u64> {
+        self.slot(id).and_then(|s| s.first().copied()).filter(|v| *v >= 0.0).map(|v| v as u64)
+    }
+    /// A text / hidden parameter's string (empty for other ids).
+    pub fn text(&self, id: &str) -> &str {
+        let mut at = 0;
+        for p in &self.manifest.params {
+            if p.kind.is_text() {
+                if p.id == id {
+                    return self.texts.get(at).map(String::as_str).unwrap_or("");
+                }
+                at += 1;
+            }
+        }
+        ""
     }
 }
 
@@ -279,9 +474,32 @@ pub trait EffectPlugin: Send + Sync {
     fn source(&self) -> String {
         "built-in".into()
     }
+    /// API 2: transparent pixels to add on every side of the buffer before rendering (glows,
+    /// blurs, regions of definition larger than the input), in buffer pixels. `layer_size` is
+    /// the layer's size in layer pixels (the frame's [`PluginFrame::layer_size`]; 0 when unknown)
+    /// and `instance_key` the [`PluginHost::instance_key`] this render will have.
+    fn padding(&self, _params: &PluginParams, _time: f64, _scale: f64, _layer_size: [f64; 2], _instance_key: u64) -> u32 {
+        0
+    }
+    /// API 2: [`EffectPlugin::render`] with host services. The default calls `render`. May be
+    /// called from several threads at once.
+    fn render_v2(&self, frame: &mut PluginFrame, params: &PluginParams, time: f64, _host: &dyn PluginHost) -> Result<(), String> {
+        self.render(frame, params, time)
+    }
+    /// Whether rendering reads the layer at other times (its neighbouring frames). Default
+    /// false; the render cache keys a layer with such an effect on its layer time. WebAssembly
+    /// ABI 2 plug-ins return true.
+    fn reads_other_times(&self) -> bool {
+        false
+    }
 }
 
-static SLOTS: [OnceLock<Arc<dyn EffectPlugin>>; MAX_PLUGINS] = [const { OnceLock::new() }; MAX_PLUGINS];
+struct Registered {
+    plugin: Arc<dyn EffectPlugin>,
+    manifest: PluginManifest,
+    temporal: bool,
+}
+static SLOTS: [OnceLock<Registered>; MAX_PLUGINS] = [const { OnceLock::new() }; MAX_PLUGINS];
 
 /// Registered plug-in effects, in registration order.
 fn plugin_specs() -> &'static RwLock<Vec<&'static EffectSpec>> {
@@ -294,9 +512,39 @@ pub fn plugins() -> Vec<&'static EffectSpec> {
     plugin_specs().read().map(|v| v.clone()).unwrap_or_default()
 }
 
+/// The last render error of each plug-in effect (cleared by its next good render), so the UI can
+/// show it on the effect.
+fn render_errors() -> &'static RwLock<std::collections::HashMap<String, String>> {
+    static E: OnceLock<RwLock<std::collections::HashMap<String, String>>> = OnceLock::new();
+    E.get_or_init(Default::default)
+}
+
+/// Why the last render of plug-in effect `id` failed, if it did (the frame was left as it was).
+pub fn plugin_error(id: &str) -> Option<String> {
+    render_errors().read().ok()?.get(id).cloned()
+}
+
+fn set_plugin_error(id: &str, error: Option<String>) {
+    let Ok(mut m) = render_errors().write() else { return };
+    match error {
+        Some(e) => {
+            m.insert(id.to_string(), e);
+        }
+        None => {
+            m.remove(id);
+        }
+    }
+}
+
 /// The plug-in behind a registered effect id.
 pub fn plugin(id: &str) -> Option<Arc<dyn EffectPlugin>> {
-    SLOTS.iter().filter_map(|s| s.get()).find(|p| p.manifest().id == id).cloned()
+    SLOTS.iter().filter_map(OnceLock::get).find(|p| p.manifest.id == id).map(|p| p.plugin.clone())
+}
+
+/// Whether the registered plug-in `id` reads the layer at other times (its neighbouring frames),
+/// so the render cache must key its layer on the layer time.
+pub fn reads_other_times(id: &str) -> bool {
+    SLOTS.iter().filter_map(OnceLock::get).any(|p| p.manifest.id == id && p.temporal)
 }
 
 fn leak(s: &str) -> &'static str {
@@ -305,15 +553,25 @@ fn leak(s: &str) -> &'static str {
 
 fn param_spec(p: &PluginParam) -> ParamSpec {
     let (default, ui) = match &p.kind {
-        PluginParamKind::Slider { default, min, max, slider_min, slider_max, decimals } => (
+        PluginParamKind::Slider { default, min, max, slider_min, slider_max, decimals, integer } => (
             Value::Scalar(*default),
-            ParamUi::Slider { min: *min, max: *max, slider_min: slider_min.unwrap_or(*min), slider_max: slider_max.unwrap_or(*max), decimals: *decimals },
+            ParamUi::Slider {
+                min: *min,
+                max: *max,
+                slider_min: slider_min.unwrap_or(*min),
+                slider_max: slider_max.unwrap_or(*max),
+                decimals: if *integer { 0 } else { *decimals },
+            },
         ),
         PluginParamKind::Angle { default } => (Value::Scalar(*default), ParamUi::Angle),
         PluginParamKind::Checkbox { default } => (Value::Bool(*default), ParamUi::Checkbox),
         PluginParamKind::Popup { options, default } => (Value::Enum(*default), ParamUi::Popup { options: options.clone() }),
         PluginParamKind::Point { default } => (Value::Vec2(*default), ParamUi::Point),
         PluginParamKind::Color { default } => (Value::Color(*default), ParamUi::Color),
+        PluginParamKind::Point3 { default } => (Value::Vec3(*default), ParamUi::Point3),
+        PluginParamKind::Layer => (Value::Layer(None), ParamUi::Layer),
+        PluginParamKind::Text { default } => (Value::Str(default.clone()), ParamUi::Text),
+        PluginParamKind::Hidden { default } => (Value::Str(default.clone()), ParamUi::Hidden),
     };
     ParamSpec { id: leak(&p.id), name: leak(&p.name), default, ui }
 }
@@ -322,15 +580,21 @@ fn param_spec(p: &PluginParam) -> ParamSpec {
 /// applied by id like a built-in. Fails for a bad manifest, a taken id or when
 /// [`MAX_PLUGINS`] are registered.
 pub fn register_plugin(plugin: Arc<dyn EffectPlugin>) -> Result<&'static EffectSpec, String> {
-    let m = plugin.manifest().clone();
-    m.validate()?;
+    let (manifest, temporal) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (plugin.manifest(), plugin.reads_other_times()))).map_err(panic_error)?;
+    manifest.validate()?;
+    let m = manifest.clone();
     let mut specs = plugin_specs().write().map_err(|_| "plug-in registry poisoned".to_string())?;
     if crate::registry().iter().any(|s| s.id == m.id) || specs.iter().any(|s| s.id == m.id) {
         return Err(format!("an effect with id `{}` is already registered", m.id));
     }
-    let slot = SLOTS.iter().position(|s| s.get().is_none()).ok_or_else(|| format!("too many plug-ins (at most {MAX_PLUGINS})"))?;
+    let slot = SLOTS
+        .iter()
+        .position(|s| s.get().is_none())
+        .ok_or_else(|| format!("too many plug-in effects: a session registers at most {MAX_PLUGINS}; remove some plug-ins and restart EffectCraft"))?;
     let trampoline = *TRAMPOLINES.get(slot).ok_or("plug-in trampoline unavailable")?;
-    SLOTS.get(slot).ok_or("plug-in slot unavailable")?.set(plugin).map_err(|_| "plug-in slot taken".to_string())?;
+    let location = SLOTS.get(slot).ok_or("plug-in slot unavailable")?;
+    specs.try_reserve(1).map_err(|e| format!("cannot reserve plug-in registry entry: {e}"))?;
     let spec: &'static EffectSpec = Box::leak(Box::new(EffectSpec {
         id: leak(&m.id),
         name: leak(&m.name),
@@ -340,6 +604,7 @@ pub fn register_plugin(plugin: Arc<dyn EffectPlugin>) -> Result<&'static EffectS
         gpu: false,
         float: true,
     }));
+    location.set(Registered { plugin, manifest: m, temporal }).map_err(|_| "plug-in slot taken")?;
     specs.push(spec);
     Ok(spec)
 }
@@ -349,25 +614,85 @@ fn trampoline<const I: usize>(ctx: &EffectCtx, buf: Buf) -> Result<Buf, String> 
     run_slot(I, ctx, buf)
 }
 
-macro_rules! trampolines {
-    ($($i:literal)*) => { [$(trampoline::<$i> as CheckedRenderFn),*] };
+/// Concatenate `A` runs of `B` render functions (`N` = `A * B`), for the table below.
+const fn concat<const A: usize, const B: usize, const N: usize>(parts: [[CheckedRenderFn; B]; A]) -> [CheckedRenderFn; N] {
+    let mut out = [trampoline::<0> as CheckedRenderFn; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = parts[i / B][i % B];
+        i += 1;
+    }
+    out
 }
 
-const TRAMPOLINES: [CheckedRenderFn; MAX_PLUGINS] = trampolines!(
-    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
-    32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
-);
+/// 16 trampolines `base ..= base + 15`.
+macro_rules! t16 {
+    ($b:expr) => {
+        [
+            trampoline::<{ $b }> as CheckedRenderFn,
+            trampoline::<{ $b + 1 }> as CheckedRenderFn,
+            trampoline::<{ $b + 2 }> as CheckedRenderFn,
+            trampoline::<{ $b + 3 }> as CheckedRenderFn,
+            trampoline::<{ $b + 4 }> as CheckedRenderFn,
+            trampoline::<{ $b + 5 }> as CheckedRenderFn,
+            trampoline::<{ $b + 6 }> as CheckedRenderFn,
+            trampoline::<{ $b + 7 }> as CheckedRenderFn,
+            trampoline::<{ $b + 8 }> as CheckedRenderFn,
+            trampoline::<{ $b + 9 }> as CheckedRenderFn,
+            trampoline::<{ $b + 10 }> as CheckedRenderFn,
+            trampoline::<{ $b + 11 }> as CheckedRenderFn,
+            trampoline::<{ $b + 12 }> as CheckedRenderFn,
+            trampoline::<{ $b + 13 }> as CheckedRenderFn,
+            trampoline::<{ $b + 14 }> as CheckedRenderFn,
+            trampoline::<{ $b + 15 }> as CheckedRenderFn,
+        ]
+    };
+}
+
+/// Four runs of `$inner` (each `$n` long, starting `$n` apart) from `$b`: `$total` trampolines.
+macro_rules! x4 {
+    ($inner:ident, $b:expr, $n:literal, $total:literal) => {
+        concat::<4, $n, $total>([$inner!($b), $inner!($b + $n), $inner!($b + 2 * $n), $inner!($b + 3 * $n)])
+    };
+}
+macro_rules! t64 {
+    ($b:expr) => {
+        x4!(t16, $b, 16, 64)
+    };
+}
+macro_rules! t256 {
+    ($b:expr) => {
+        x4!(t64, $b, 64, 256)
+    };
+}
+macro_rules! t1024 {
+    ($b:expr) => {
+        x4!(t256, $b, 256, 1024)
+    };
+}
+
+const TRAMPOLINES: [CheckedRenderFn; MAX_PLUGINS] = t1024!(0);
 
 /// Flatten an instance's evaluated parameters for the plug-in (points mapped to frame pixels).
 pub fn flatten(m: &PluginManifest, ctx: &EffectCtx, buf: &Buf) -> Vec<f64> {
+    flatten_params(m, ctx.params, buf.offset, buf.scale)
+}
+
+/// [`flatten`] for any evaluated parameters, with points mapped by buffer `offset` and `scale`.
+pub fn flatten_params(m: &PluginManifest, params: &Params, offset: [f64; 2], scale: f64) -> Vec<f64> {
+    let to_px = |q: [f64; 2]| (q[0] * scale + offset[0], q[1] * scale + offset[1]);
     let mut out = Vec::with_capacity(m.flat_len());
     for p in &m.params {
-        let v = ctx.params.get(&p.id);
+        let v = params.get(&p.id);
         match &p.kind {
             PluginParamKind::Point { .. } => {
-                let q = v.map(Value::as_vec2).unwrap_or([0.0; 2]);
-                let (x, y) = buf.to_px(q);
+                let (x, y) = to_px(v.map(Value::as_vec2).unwrap_or([0.0; 2]));
                 out.extend([x, y]);
+            }
+            PluginParamKind::Point3 { default } => {
+                let q = v.map(Value::as_vec3).unwrap_or(*default);
+                let (x, y) = to_px([q[0], q[1]]);
+                out.extend([x, y, q[2]]);
             }
             PluginParamKind::Color { .. } => {
                 let c = v.map(Value::as_color).unwrap_or([1.0; 4]);
@@ -375,37 +700,163 @@ pub fn flatten(m: &PluginManifest, ctx: &EffectCtx, buf: &Buf) -> Vec<f64> {
             }
             PluginParamKind::Checkbox { .. } => out.push(if v.map(Value::as_bool).unwrap_or(false) { 1.0 } else { 0.0 }),
             PluginParamKind::Popup { .. } => out.push(v.map(Value::as_enum).unwrap_or(0) as f64),
+            PluginParamKind::Layer => out.push(v.and_then(Value::as_layer).map(|l| l as f64).unwrap_or(-1.0)),
+            PluginParamKind::Text { .. } | PluginParamKind::Hidden { .. } => {}
             _ => out.push(v.map(Value::as_f64).unwrap_or(0.0)),
         }
     }
     out
 }
 
+/// The strings of an instance's text / hidden parameters, in declaration order.
+fn flatten_texts(m: &PluginManifest, params: &Params) -> Result<Vec<String>, String> {
+    let mut remaining = MAX_TEXT_BYTES;
+    let mut texts = Vec::new();
+    for p in &m.params {
+        if let PluginParamKind::Text { default } | PluginParamKind::Hidden { default } = &p.kind {
+            let src = match params.get(&p.id) {
+                Some(Value::Str(s)) => s,
+                _ => default,
+            };
+            remaining = remaining.checked_sub(src.len()).ok_or("plug-in text parameters exceed the per-frame byte limit")?;
+            let mut text = String::new();
+            text.try_reserve_exact(src.len()).map_err(|e| format!("cannot reserve plug-in text: {e}"))?;
+            text.push_str(src);
+            texts.push(text);
+        }
+    }
+    Ok(texts)
+}
+
+/// The host services of one render, on top of the effect context and the (padded) buffer.
+struct RenderHost<'a, 'b> {
+    ctx: &'a EffectCtx<'b>,
+    manifest: &'a PluginManifest,
+    width: u32,
+    height: u32,
+    offset: [f64; 2],
+    scale: f64,
+}
+
+impl RenderHost<'_, '_> {
+    /// The frame's pixel grid without pixels (what [`crate::util::fit_layer`] measures).
+    fn grid(&self) -> Buf {
+        Buf { img: crate::Image { width: self.width, height: self.height, data: vec![] }, offset: self.offset, scale: self.scale }
+    }
+}
+
+impl PluginHost for RenderHost<'_, '_> {
+    fn input_at(&self, layer_time: f64) -> Option<PluginImage> {
+        let host = self.ctx.env.host?;
+        host.self_at(layer_time, self.ctx.env.effect_index).map(PluginImage::from_buf)
+    }
+
+    fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage> {
+        let ctx = self.ctx;
+        let lid = ctx.params.get(param_id)?.as_layer()?;
+        let other = if (layer_time - ctx.time).abs() < 1e-9 {
+            ctx.layer_param(param_id, true)?
+        } else {
+            let host = ctx.env.host?;
+            // Source / Masks show no effects; the default (Effects & Masks) does.
+            let with_effects = !matches!(ctx.params.get(&crate::layer_source_id(param_id)).map(Value::as_enum), Some(0 | 1));
+            host.layer_at(lid, ctx.env.comp_time + (layer_time - ctx.time), with_effects)?
+        };
+        let img = crate::util::fit_layer(ctx, &self.grid(), &other, false);
+        Some(PluginImage { width: img.width, height: img.height, pixels: img.data, origin: self.offset, scale: self.scale })
+    }
+
+    fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
+        let p = self.ctx.env.host?.params_at(layer_time)?;
+        Some((flatten_params(self.manifest, &p, self.offset, self.scale), flatten_texts(self.manifest, &p).ok()?))
+    }
+
+    fn frame_rate(&self) -> f64 {
+        self.ctx.fps()
+    }
+
+    fn time(&self) -> f64 {
+        self.ctx.time
+    }
+
+    fn instance_key(&self) -> u64 {
+        ctx_instance_key(self.ctx)
+    }
+
+    fn frame_range(&self) -> Option<(f64, f64)> {
+        self.ctx.env.layer_span
+    }
+}
+
+fn panic_error(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message =
+        payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("non-string panic payload");
+    format!("Rust plug-in panicked: {}", message.chars().take(1024).collect::<String>())
+}
+
 fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Result<Buf, String> {
-    let plugin = SLOTS.get(slot).and_then(OnceLock::get).ok_or("plug-in slot unavailable")?;
-    // A native plug-in has no sandbox. Keep escaped Rust panics inside the checked boundary;
-    // provisional pixels are discarded by the caller, with no full-frame backup copy.
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        PluginFrame { width: buf.img.width, height: buf.img.height, pixels: &mut buf.img.data, scale: buf.scale }.validate_geometry(ctx.time)?;
-        let m = plugin.manifest();
-        m.validate()?;
+    let Registered { plugin, manifest: m, .. } = SLOTS.get(slot).and_then(OnceLock::get).ok_or("plug-in slot unavailable")?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        PluginFrame {
+            width: buf.img.width,
+            height: buf.img.height,
+            pixels: &mut buf.img.data,
+            scale: buf.scale,
+            origin: buf.offset,
+            layer_size: ctx.layer_size,
+        }
+        .validate_geometry(ctx.time)?;
         for parameter in &m.params {
-            if ctx.params.get(&parameter.id).is_some_and(|value| value.components().iter().any(|v| !v.is_finite())) {
+            if ctx.params.get(&parameter.id).is_some_and(|value| match value {
+                Value::Scalar(v) => !v.is_finite(),
+                Value::Vec2(v) => v.iter().any(|n| !n.is_finite()),
+                Value::Vec3(v) => v.iter().any(|n| !n.is_finite()),
+                Value::Color(v) => v.iter().any(|n| !n.is_finite()),
+                _ => false,
+            }) {
                 return Err(format!("plug-in parameter `{}` must be finite", parameter.id));
             }
         }
-        let flat = flatten(m, ctx, &buf);
-        let params = PluginParams { manifest: m, flat: &flat };
-        let mut frame = PluginFrame { width: buf.img.width, height: buf.img.height, pixels: &mut buf.img.data, scale: buf.scale };
+        let texts = flatten_texts(m, ctx.params)?;
+        let mut flat = flatten(m, ctx, &buf);
+        if flat.iter().any(|v| !v.is_finite()) {
+            return Err("plug-in flattened parameters must be finite".into());
+        }
+        let pad = plugin.padding(&PluginParams { manifest: m, flat: &flat, texts: &texts }, ctx.time, buf.scale, ctx.layer_size, ctx_instance_key(ctx));
+        let pad = buf.img.effective_pad(crate::pad_within_budget(buf.img.width, buf.img.height, pad.min(MAX_PADDING)));
+        if pad > 0 {
+            let (width, height) = (buf.img.width + 2 * pad, buf.img.height + 2 * pad);
+            let n = pixel_count(width, height)?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(n).map_err(|e| format!("cannot reserve plug-in padding: {e}"))?;
+            data.resize(n, [0.0; 4]);
+            let offset = pad as usize * width as usize + pad as usize;
+            let rows = data.get_mut(offset..).ok_or("plug-in padding offset invalid")?.chunks_mut(width as usize);
+            for (input, row) in buf.img.data.chunks_exact(buf.img.width as usize).zip(rows) {
+                row.get_mut(..input.len()).ok_or("plug-in padding row invalid")?.copy_from_slice(input);
+            }
+            buf.img = crate::Image { width, height, data };
+            buf.offset[0] += f64::from(pad);
+            buf.offset[1] += f64::from(pad);
+            flat = flatten(m, ctx, &buf);
+        }
+        let params = PluginParams { manifest: m, flat: &flat, texts: &texts };
+        let (width, height, offset, scale) = (buf.img.width, buf.img.height, buf.offset, buf.scale);
+        let host = RenderHost { ctx, manifest: m, width, height, offset, scale };
+        let mut frame = PluginFrame { width, height, pixels: &mut buf.img.data, scale, origin: offset, layer_size: ctx.layer_size };
         frame.validate(&params, ctx.time)?;
-        plugin.render(&mut frame, &params, ctx.time)?;
+        plugin.render_v2(&mut frame, &params, ctx.time, &host)?;
         Ok(buf)
     }))
-    .map_err(|payload| {
-        let message =
-            payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("non-string panic payload");
-        format!("Rust plug-in panicked: {}", message.chars().take(1024).collect::<String>())
-    })?
+    .map_err(panic_error)
+    .and_then(|r| r);
+    if let Err(error) = &result {
+        log::warn!("plug-in `{}`: {error}", m.id);
+        set_plugin_error(&m.id, Some(error.chars().take(2048).collect()));
+    } else if render_errors().read().is_ok_and(|errors| errors.contains_key(&m.id)) {
+        set_plugin_error(&m.id, None);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -467,8 +918,10 @@ mod tests {
         params.values.insert("mode".into(), Value::Scalar(2.0));
         let error = render(&params, Image::new(2, 2), 0.0, 1.0, [0.0; 2]).unwrap_err();
         assert!(error.contains("Rust plug-in panicked: synthetic native panic"), "{error}");
+        assert_eq!(plugin_error(spec.id), Some(error));
         params.values.insert("mode".into(), Value::Scalar(0.0));
         assert_eq!(render(&params, Image::new(2, 2), 0.0, 1.0, [0.0; 2]).unwrap().img.get(0, 0), [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(plugin_error(spec.id), None);
         let valid_calls = calls.load(Ordering::SeqCst);
         for image in [
             Image { width: u32::MAX, height: u32::MAX, data: Vec::new() },
@@ -492,7 +945,7 @@ mod tests {
                 assert!(render(&bad, Image::new(2, 2), 0.0, 1.0, [0.0; 2]).unwrap_err().contains(id));
             }
         }
-        assert!(render(&params, Image::new(2, 2), 0.0, 1.0, [f64::INFINITY, 0.0]).unwrap_err().contains("flattened parameter"));
+        assert!(render(&params, Image::new(2, 2), 0.0, 1.0, [f64::INFINITY, 0.0]).unwrap_err().contains("origin"));
         let mut overflow = params.clone();
         overflow.values.insert("point".into(), Value::Vec2([f64::MAX; 2]));
         assert!(render(&overflow, Image::new(2, 2), 0.0, 4.0, [0.0; 2]).unwrap_err().contains("flattened parameter"));
@@ -507,7 +960,7 @@ mod tests {
             "params": [{"id": "one", "name": "One", "type": "angle"}]
         }))
         .unwrap();
-        let params = PluginParams { manifest: &manifest, flat: &[7.0] };
+        let params = PluginParams { manifest: &manifest, flat: &[7.0], texts: &[] };
         assert_eq!(params.point("one"), [0.0; 2]);
         assert_eq!(params.color("one"), [1.0; 4]);
         for kind in [

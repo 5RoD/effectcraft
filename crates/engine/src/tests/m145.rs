@@ -708,6 +708,11 @@ fn dynamic_menus_and_window_viewer_labels() {
     s.prefs.push_recent("/p/One.ecproj");
     let (e, _) = crate::menus::dynamic(&s, "recentProjects", &Default::default());
     assert_eq!((e[0].label.as_str(), e[0].command.as_str()), ("One.ecproj", "file.openRecent"));
+    // Two projects with the same file name show their paths.
+    s.prefs.push_recent("/q/One.ecproj");
+    s.prefs.push_recent("/p/Two.ecproj");
+    let (e, _) = crate::menus::dynamic(&s, "recentProjects", &Default::default());
+    assert_eq!(e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Two.ecproj", "/q/One.ecproj", "/p/One.ecproj"]);
     assert_eq!(crate::menus::dynamic(&s, "history", &Default::default()).0.len(), s.history.undo.len());
     let a = solid(&mut s, "#ff0000");
     s.state.selected_layers = vec![LayerId(a)];
@@ -797,4 +802,35 @@ fn replace_with_precomp_swaps_every_use_of_the_item_for_one_new_comp() {
     // Compositions and folders can't be precomposed this way.
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": other.0})).is_err());
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": 999_999})).is_err());
+}
+
+#[test]
+fn save_copy_xml_restores_edit_branches_without_switching_the_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("active.ecproj");
+    let copy = dir.path().join("copy.ecprojx");
+    let mut session = crate::Session { check_footage_on_open: false, ..Default::default() };
+    session.execute("comp.new", json!({"name":"History", "width":64, "height":64})).unwrap();
+    session.execute("file.saveAs", json!({"path":path})).unwrap();
+    session.execute("layer.newNull", json!({"name":"First future"})).unwrap();
+    session.execute("edit.undo", json!({})).unwrap();
+    session.execute("layer.newNull", json!({"name":"Second future"})).unwrap();
+    let before = session.project.clone();
+    let history = session.history_tree();
+    let original = std::fs::read(&path).unwrap();
+    session.execute("file.saveCopyAsXml", json!({"path":copy})).unwrap();
+    assert_eq!(session.path.as_deref(), path.to_str());
+    assert!(std::sync::Arc::ptr_eq(&session.project, &before) && session.needs_save());
+    assert_eq!(session.history_tree(), history);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let mut reopened = crate::Session { check_footage_on_open: false, ..Default::default() };
+    reopened.execute("file.open", json!({"path":copy})).unwrap();
+    assert_eq!(reopened.history_tree().len(), history.len());
+    assert_eq!(reopened.history.branches.len(), 1);
+    assert!(
+        reopened.history.branches[0]
+            .steps
+            .iter()
+            .any(|(_, state)| { state.comps().any(|(_, comp)| comp.layers.iter().any(|layer| layer.name == "First future")) })
+    );
 }

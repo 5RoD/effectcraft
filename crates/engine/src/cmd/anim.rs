@@ -45,6 +45,7 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
         clip.push(KeyClip { layer: lid, path, keys });
     }
     let n: usize = clip.iter().map(|c| c.keys.len()).sum();
+    s.state.keyframe_text = crate::keyframe_text::text(&s.project, comp, &s.state.selected_keys, &[]);
     s.state.key_clipboard = clip;
     s.state.clip_is_keys = true;
     Ok(json!(n))
@@ -53,6 +54,10 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
 /// Values of the same kind (and dimensionality) can receive each other's keys.
 fn compatible(a: &Property, b: &effectcraft_keyframe::Value) -> bool {
     a.value.kind_name() == b.kind_name() && a.value.components().len() == b.components().len()
+}
+
+pub(crate) fn locked_selection(comp: &effectcraft_project::Comp, selected: &[KeyRef]) -> Vec<KeyRef> {
+    selected.iter().filter(|k| comp.layer(k.layer).is_some_and(|l| l.switches.locked)).copied().collect()
 }
 
 /// Paste copied keyframes at the current time into the target layers' properties.
@@ -89,6 +94,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plan: Vec<(LayerId, Uid, usize)> = vec![];
     for (ti, lid) in targets.iter().enumerate() {
         let Some(l) = comp.layer(*lid) else { continue };
+        if l.switches.locked {
+            continue;
+        }
         for (ci, c) in clip.iter().enumerate() {
             if paired && sources.get(ti) != Some(&c.layer) {
                 continue;
@@ -110,11 +118,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if plan.is_empty() {
-        return Err(bad("keys.paste", "no compatible property to paste into (select a property of the same type)"));
+        return Err(bad("keys.paste", "no compatible unlocked property to paste into (unlock the target or select a property of the same type)"));
     }
     s.edit("Paste Keyframes", merge_p(p), |proj, st| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
-        let mut sel = vec![];
+        let mut sel = locked_selection(comp, &st.selected_keys);
+        let retained = sel.len();
         for (lid, uid, ci) in &plan {
             let Some(l) = comp.layer_mut(*lid) else { continue };
             let times: Vec<Tick> = clip[*ci].keys.iter().map(|k| l.layer_time(t + k.time)).collect();
@@ -137,8 +146,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             let spatial = pr.spatial;
             retime_roving(&mut pr.keys, spatial);
         }
+        let pasted = sel.len().saturating_sub(retained);
         st.selected_keys = sel;
-        Ok(json!(st.selected_keys.len()))
+        Ok(json!(pasted))
     })
 }
 
@@ -176,50 +186,60 @@ pub(super) fn paste_path(s: &mut Session, p: &Value, (cid, lid, uid): (ItemId, L
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let t = time_p(s, p, Some(comp));
     let target = comp.layer(lid).ok_or(EngineError::NoComp)?;
-    let mut order: Vec<usize> = (0..path.vertices.len()).collect();
-    if path.closed && !order.is_empty() {
-        order.push(0);
+    if target.switches.locked {
+        return Err(bad("keys.paste", "the target layer is locked"));
     }
-    if order.is_empty() {
-        return Err(bad("keys.paste", "the copied path has no points"));
+    const CMD: &str = "keys.paste";
+    let vertices = path.vertices.len();
+    if vertices == 0 {
+        return Err(bad(CMD, "the copied path has no points"));
     }
-    let span = Tick::from_seconds_f64(2.0).0 / i64::try_from(order.len().saturating_sub(1).max(1)).unwrap_or(i64::MAX);
-    let at = |xy: Option<&[f64; 2]>| {
+    let point = |xy: Option<&[f64; 2]>| {
         let [x, y] = xy.copied().unwrap_or_default();
-        [x, y, 0.0]
+        if x.is_finite() && y.is_finite() { Ok([x, y, 0.0]) } else { Err(bad(CMD, "the copied path contains a non-finite point or tangent")) }
     };
-    let last = order.len() - 1;
-    let keys: Vec<(Tick, KValue, [f64; 3], [f64; 3], bool)> = order
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let [x, y, z] = at(path.vertices.get(v));
-            let value = match target.props.find(uid).map(|pr| &pr.value) {
-                Some(KValue::Vec2(_)) => KValue::Vec2([x, y]),
-                _ => KValue::Vec3([x, y, z]),
-            };
-            let time = target.layer_time(t + Tick(span.saturating_mul(i64::try_from(i).unwrap_or(i64::MAX))));
-            (time, value, at(path.in_tangents.get(v)), at(path.out_tangents.get(v)), i != 0 && i != last)
-        })
-        .collect();
+    let last = vertices.saturating_add(usize::from(path.closed)).saturating_sub(1);
+    let span = Tick::from_seconds_f64(2.0).0 / i64::try_from(last.max(1)).unwrap_or(i64::MAX);
+    let two_d = matches!(target.props.find(uid).map(|p| &p.value), Some(KValue::Vec2(_)));
+    let mut keys: Vec<_> = Vec::new();
+    keys.try_reserve_exact(last.saturating_add(1)).map_err(|e| bad(CMD, format!("cannot reserve pasted path keys: {e}")))?;
+    let mut previous = None;
+    for i in 0..=last {
+        let v = if i == vertices { 0 } else { i };
+        let [x, y, z] = point(path.vertices.get(v))?;
+        let value = if two_d { KValue::Vec2([x, y]) } else { KValue::Vec3([x, y, z]) };
+        let offset = i64::try_from(i).ok().and_then(|i| span.checked_mul(i)).and_then(|d| t.0.checked_add(d));
+        let at = Tick(offset.ok_or_else(|| super::effect::effect_time_error(CMD))?);
+        let time = super::effect::effect_time(target, at, false, CMD)?;
+        if previous == Some(time) {
+            return Err(bad(CMD, "the layer's time stretch maps multiple path vertices to the same tick"));
+        }
+        previous = Some(time);
+        keys.push((time, value, point(path.in_tangents.get(v))?, point(path.out_tangents.get(v))?, i != 0 && i != last));
+    }
     s.edit("Paste Keyframes", merge_p(p), |proj, st| {
+        let comp = proj.comp(cid).ok_or(EngineError::NoComp)?;
+        let mut selected = locked_selection(comp, &st.selected_keys);
+        let retained = selected.len();
         let l = super::layer_mut(proj, cid, lid)?;
         let pr = l.props.find_mut(uid).ok_or_else(|| bad("keys.paste", "no property"))?;
-        let mut sel = vec![];
+        let mut sel = std::collections::HashSet::new();
         for (time, value, spatial_in, spatial_out, roving) in keys {
             let k = Keyframe { spatial_in, spatial_out, spatial_auto: false, roving, ..Keyframe::new(time, value) };
             match pr.keys.binary_search_by(|x| x.time.cmp(&time)) {
                 Ok(i) => pr.keys[i] = k,
                 Err(i) => pr.keys.insert(i, k),
             }
-            sel.push(time);
+            sel.insert(time);
         }
         // Re-timing keeps the keys' order, so the pasted keys are found again by index.
         let pasted: Vec<usize> = pr.keys.iter().enumerate().filter(|(_, k)| sel.contains(&k.time)).map(|(i, _)| i).collect();
         let spatial = pr.spatial;
         retime_roving(&mut pr.keys, spatial);
-        st.selected_keys = pasted.iter().filter_map(|&i| pr.keys.get(i)).map(|k| KeyRef { layer: lid, prop: uid, time: k.time }).collect();
-        Ok(json!(st.selected_keys.len()))
+        selected.extend(pasted.iter().filter_map(|&i| pr.keys.get(i)).map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));
+        let count = selected.len().saturating_sub(retained);
+        st.selected_keys = selected;
+        Ok(json!(count))
     })
 }
 
@@ -298,6 +318,9 @@ fn set_key(s: &mut Session, p: &Value) -> Result<Value> {
     let base = KeyTimeBase::from_params(p, "keys.set")?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+    if layer.switches.locked {
+        return Err(bad("keys.set", "the layer is locked"));
+    }
     let t = key_time(layer, comp.frame_rate, p, "time", base, "keys.set", false)?.ok_or_else(|| bad("keys.set", "missing `time` (layer time by default)"))?;
     let new_t = key_time(layer, comp.frame_rate, p, "newTime", base, "keys.set", true)?;
     let value = p.get("value").cloned();
@@ -352,6 +375,9 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
     let influence = f_p(p, "influence").map(|v| (v / 100.0).clamp(0.001, 1.0));
     s.edit("Keyframe Velocity", merge_p(p), |proj, _| {
         let l = super::layer_mut(proj, cid, lid)?;
+        if l.switches.locked {
+            return Err(bad("keys.setEase", "the layer is locked"));
+        }
         let pr = l.props.find_mut(uid).ok_or_else(|| bad("keys.setEase", "no property"))?;
         let i = nearest_key(&pr.keys, t).ok_or_else(|| bad("keys.setEase", "no keyframes"))?;
         let spatial = pr.spatial;
@@ -498,7 +524,13 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
         }
         let mut new_sel = vec![];
         for ((lid, uid), times) in groups {
-            let Some(pr) = comp.layer_mut(lid).and_then(|l| l.props.find_mut(uid)) else { continue };
+            let Some(layer) = comp.layer_mut(lid) else { continue };
+            // A locked layer's keys stay as they are, and stay selected.
+            if layer.switches.locked {
+                new_sel.extend(times.iter().map(|time| KeyRef { layer: lid, prop: uid, time: *time }));
+                continue;
+            }
+            let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut picked, rest): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
             effectcraft_keyframe::time_reverse(&mut picked);
             new_sel.extend(picked.iter().map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));

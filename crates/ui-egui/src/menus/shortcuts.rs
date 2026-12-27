@@ -1,6 +1,7 @@
 use super::frontend::run_engine;
 use super::invoke::invoke;
 use super::{EffectcraftApp, PanelKind, Value, held_tools, json};
+use crate::state::Tool;
 
 /// Shortcut text in this OS's notation (`⇧⌘K` on macOS, `Ctrl+Shift+K` elsewhere).
 pub fn shortcut_text(s: &str) -> String {
@@ -101,7 +102,30 @@ pub type Binding = (egui::Modifiers, egui::Key, String, Value);
 
 /// All bindings of the active keyboard shortcut preset, most modifiers first.
 pub fn bindings(session: &effectcraft_engine::Session) -> Vec<Binding> {
-    scoped_bindings(session, None)
+    let mut v: Vec<Binding> = Vec::new();
+    for (sc, b) in session.shortcuts().bindings() {
+        if sc.starts_with("Physical+") {
+            continue;
+        }
+        // A Ctrl+Cmd chord is macOS-only: elsewhere Cmd already means Ctrl.
+        if !cfg!(target_os = "macos") && sc.split('+').any(|p| p == "Ctrl") && sc.split('+').any(|p| p == "Cmd") {
+            continue;
+        }
+        if let Some((m, k)) = parse_shortcut(sc) {
+            if m.shift
+                && let Some(alias) = shifted_alias(k)
+            {
+                v.push((m, alias, b.command.clone(), b.params.clone()));
+            }
+            v.push((m, k, b.command.clone(), b.params.clone()));
+        }
+    }
+    v.sort_by_key(|(m, _, id, _)| std::cmp::Reverse((m.command as u8 + m.shift as u8 + m.alt as u8 + m.ctrl as u8, camera_framing_shortcut(id))));
+    v
+}
+
+fn camera_framing_shortcut(id: &str) -> bool {
+    matches!(id, "view.cameraLookAtSelected" | "view.cameraLookAtAll")
 }
 
 fn mods_match(want: egui::Modifiers, got: egui::Modifiers) -> bool {
@@ -116,8 +140,8 @@ pub fn chord_matches(session: &effectcraft_engine::Session, command: &str, key: 
     bindings(session).into_iter().any(|(m, k, id, _)| id == command && k == key && mods_match(m, mods))
 }
 
-/// Whether a Deselect All chord matched by [`chord_matches`] may run while a text editor holds
-/// the keyboard. Chords carrying Cmd/Ctrl/Alt are command chords (the editor treats them as
+/// Whether a Deselect All or Duplicate chord matched by [`chord_matches`] may run while a text
+/// editor holds the keyboard. Chords carrying Cmd/Ctrl/Alt are command chords (the editor treats them as
 /// such for undo and the rest), and function keys never type, so those forward from the editor;
 /// a chord that could instead produce a character — a bare or Shift-only letter, digit or
 /// punctuation key, as from a pathological bare-letter rebinding — stays with the editor so
@@ -159,6 +183,24 @@ pub(super) fn modifiers_at_start(ctx: &egui::Context) -> Option<egui::Modifiers>
     })
 }
 
+/// The shortcut contexts active now (`effectcraft_engine::shortcuts::CONTEXT_SCOPES`): text
+/// being edited in the viewer, a paint tool or a camera tool active, a mask selected.
+pub fn active_contexts(app: &EffectcraftApp) -> Vec<&'static str> {
+    let mut out = vec![];
+    if app.session.state.text_edit.is_some() {
+        out.push("TextEditing");
+    }
+    match app.ui.tool {
+        Tool::Brush | Tool::Clone | Tool::Eraser => out.push("Paint"),
+        Tool::Orbit | Tool::PanCamera | Tool::Dolly => out.push("Camera"),
+        _ => {}
+    }
+    if app.session.selected_mask().is_some() {
+        out.push("Mask");
+    }
+    out
+}
+
 /// Only Shift held (Shift+Delete, not Ctrl/Alt+Shift+Delete).
 fn only_shift(m: egui::Modifiers) -> bool {
     m.shift && !m.alt && !m.ctrl && !m.command && !m.mac_cmd
@@ -190,6 +232,9 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if app.dialog == Some(crate::Dialog::LayerStyles) {
         crate::panels::layer_styles_dialog::finish(app, false);
+    } else if app.dialog == Some(crate::Dialog::GradientEditor) {
+        // Escape is Cancel: the preview rolls back.
+        crate::panels::gradient_editor::finish(app, false, ctx);
     } else if app.dialog == Some(crate::Dialog::Info) {
         crate::panels::forms::close_info(app);
     } else {
@@ -202,8 +247,35 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
         if app.dialog == Some(crate::Dialog::UnsavedChanges) {
             app.dialog_state.unsaved.command = None;
         }
+        // Escape is Cancel: a Preview that edited the project rolls back.
+        crate::panels::live_preview::cancel(app);
         app.dialog = None;
     }
+}
+
+/// Escape with a dialog open: it is Cancel. Escape while recording a shortcut cancels the
+/// recording, not the editor; so does Escape in its Delete Preset prompt.
+fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    if crate::panels::shortcut_editor::recording(app) || crate::panels::shortcut_editor::confirming(app) {
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::Info) {
+        crate::panels::forms::close_info(app);
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::GradientEditor) {
+        crate::panels::gradient_editor::finish(app, false, ctx);
+        return;
+    }
+    // Escape in Settings is Cancel: restore the settings from when it opened.
+    if app.dialog == Some(crate::Dialog::Settings)
+        && let Some(p) = app.dialog_state.prefs_snapshot.take()
+    {
+        app.session.prefs = p;
+        app.session.prefs_changed();
+    }
+    crate::panels::live_preview::cancel(app);
+    app.dialog = None;
 }
 
 type KeyEvent = (egui::Key, egui::Modifiers, bool, Option<egui::Key>);
@@ -274,32 +346,9 @@ fn numpad_star_marker(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
 }
 
-fn queued_dialog_key(app: &mut EffectcraftApp, key: egui::Key) -> bool {
-    // Escape closes dialogs.
-    if key == egui::Key::Escape && app.dialog.is_some() {
-        // Escape while recording a shortcut cancels the recording, not the editor; so does
-        // Escape in its Delete Preset prompt.
-        if crate::panels::shortcut_editor::recording(app) || crate::panels::shortcut_editor::confirming(app) {
-            return true;
-        }
-        if app.dialog == Some(crate::Dialog::Info) {
-            crate::panels::forms::close_info(app);
-            return true;
-        }
-        // Escape in Settings is Cancel: restore the settings from when it opened.
-        if app.dialog == Some(crate::Dialog::Settings)
-            && let Some(p) = app.dialog_state.prefs_snapshot.take()
-        {
-            app.session.prefs = p;
-            app.session.prefs_changed();
-        }
-        app.dialog = None;
-        return true;
-    }
-    if app.dialog.is_some() {
-        return true;
-    }
-    false
+/// Panels that handle Enter themselves (rename, apply, open the row).
+fn panel_owns_enter(kind: PanelKind) -> bool {
+    matches!(kind, PanelKind::Project | PanelKind::EffectsPresets | PanelKind::RenderQueue | PanelKind::Flowchart)
 }
 
 fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only: bool) {
@@ -340,7 +389,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     if events.is_empty() {
         return;
     }
-    let binds = scoped_bindings(&app.session, Some(app.ui.focused));
+    let binds = bindings(&app.session);
     for (key, mods, pressed, physical_key) in events {
         if !pressed {
             held_tools::release(app, ctx, key);
@@ -348,6 +397,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 continue;
             }
         }
+        // (Per event: a shortcut can change the tool, the selection or the focused panel.)
+        let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
         // Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is
         // the Hand tool (After Effects), and a drag with it must not start or stop playback.
         if key == egui::Key::Space && (!pressed || !mods.any()) {
@@ -361,11 +412,22 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 continue;
             }
         }
-        if queued_dialog_key(app, key) {
+        // Escape closes dialogs.
+        if key == egui::Key::Escape && app.dialog.is_some() {
+            cancel_dialog(app, ctx);
+            continue;
+        }
+        if app.dialog.is_some() {
+            continue;
+        }
+        if !mods.any() && crate::panels::effect_controls::handle_arrow_key(app, ctx, key) {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
             continue;
         }
         // Enter in the Project panel renames the selected item (handled by the panel).
-        if key == egui::Key::Enter && !mods.any() && app.ui.focused == PanelKind::Project {
+        // In Effects & Presets and the Render Queue Enter applies or opens the row (handled by the
+        // panel), not the layer rename.
+        if key == egui::Key::Enter && !mods.any() && panel_owns_enter(app.ui.focused) {
             continue;
         }
         // The Project panel has its own selection; a previously selected Timeline layer
@@ -385,26 +447,33 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             let _ = invoke(app, ctx, "edit.clear", json!({}));
             continue;
         }
-        // A physical binding takes precedence, within the same panel and camera scope.
-        let camera_allowed = |id: &str| !matches!(id, "view.cameraLookAtSelected" | "view.cameraLookAtAll") || app.ui.tool.is_camera();
-        let physical = physical_key.and_then(|key| {
-            app.session
-                .shortcuts()
-                .bindings()
-                .into_iter()
-                .filter_map(|(sc, b)| {
-                    let (m, k) = parse_shortcut(sc.strip_prefix("Physical+")?)?;
-                    (k == key && mods_match(m, mods) && scope_matches(&b.scope, app.ui.focused) && camera_allowed(&b.command))
-                        .then(|| (b.command.clone(), b.params.clone(), b.scope != "Application"))
-                })
-                .max_by_key(|(_, _, panel)| *panel)
-                .map(|(id, params, _)| (id, params))
+        // The narrowest active scope wins a chord: an active context, the focused panel, the
+        // application. A context's shortcut doesn't run outside it. Explicit physical bindings
+        // distinguish keys that a layout reports with the same logical name (for example AZERTY's
+        // minus and right parenthesis); they win over logical ones of the same scope rank.
+        let table = app.session.shortcuts();
+        let scope_of = |id: &str, params: &Value| {
+            if camera_framing_shortcut(id) {
+                return "Camera";
+            }
+            let key = effectcraft_engine::shortcuts::binding_key(id, params);
+            table.find(&key).map_or(effectcraft_engine::shortcuts::APP_SCOPE, |b| b.scope.as_str())
+        };
+        let physical = table.bindings().into_iter().filter_map(|(sc, b)| {
+            let (m, k) = parse_shortcut(sc.strip_prefix("Physical+")?)?;
+            let scope = if camera_framing_shortcut(&b.command) { "Camera" } else { b.scope.as_str() };
+            (Some(k) == physical_key && mods_match(m, mods)).then_some((scope, true, (&b.command, &b.params)))
         });
-        let binding = physical.or_else(|| {
-            binds.iter().find(|(m, k, id, _)| *k == key && mods_match(*m, mods) && camera_allowed(id)).map(|(_, _, id, params)| (id.clone(), params.clone()))
-        });
-        if let Some((id, params)) = binding {
-            let params = if params.is_null() { json!({}) } else { params };
+        let logical = binds.iter().filter(|(m, k, ..)| *k == key && mods_match(*m, mods)).map(|(_, _, id, params)| (scope_of(id, params), false, (id, params)));
+        let chosen = match effectcraft_engine::shortcuts::pick(physical.chain(logical), &focused, &contexts) {
+            Ok(c) => c.map(|(id, params)| (id.clone(), if params.is_null() { json!({}) } else { params.clone() })),
+            Err(scopes) => {
+                let panels: Vec<String> = scopes.iter().map(|s| effectcraft_engine::shortcuts::scope_label(s)).collect();
+                app.ui.status = format!("This shortcut belongs to {}: focus one of them", panels.join(" and "));
+                None
+            }
+        };
+        if let Some((id, params)) = chosen {
             if id == "edit.paste"
                 && let Some(text) = &pasted
             {
@@ -424,44 +493,4 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id()));
         }
     }
-}
-
-fn scope_matches(scope: &str, panel: PanelKind) -> bool {
-    let viewer = matches!(panel, PanelKind::Composition | PanelKind::Layer | PanelKind::Viewer(_));
-    match scope {
-        "Timeline" => panel == PanelKind::Timeline || viewer,
-        "Composition" => viewer,
-        "Application" => true,
-        scope => scope == panel.title(),
-    }
-}
-
-fn scoped_bindings(session: &effectcraft_engine::Session, focused: Option<PanelKind>) -> Vec<Binding> {
-    let mut v: Vec<(Binding, bool)> = Vec::new();
-    for (sc, b) in session.shortcuts().bindings() {
-        if sc.starts_with("Physical+") || focused.is_some_and(|panel| !scope_matches(&b.scope, panel)) {
-            continue;
-        }
-        // A Ctrl+Cmd chord is macOS-only: elsewhere Cmd already means Ctrl.
-        if !cfg!(target_os = "macos") && sc.split('+').any(|p| p == "Ctrl") && sc.split('+').any(|p| p == "Cmd") {
-            continue;
-        }
-        if let Some((m, k)) = parse_shortcut(sc) {
-            let panel_override = focused.is_some() && b.scope != "Application";
-            if m.shift
-                && let Some(alias) = shifted_alias(k)
-            {
-                v.push(((m, alias, b.command.clone(), b.params.clone()), panel_override));
-            }
-            v.push(((m, k, b.command.clone(), b.params.clone()), panel_override));
-        }
-    }
-    v.sort_by_key(|((m, _, id, _), panel)| {
-        std::cmp::Reverse((
-            m.command as u8 + m.shift as u8 + m.alt as u8 + m.ctrl as u8,
-            *panel,
-            matches!(id.as_str(), "view.cameraLookAtSelected" | "view.cameraLookAtAll"),
-        ))
-    });
-    v.into_iter().map(|(binding, _)| binding).collect()
 }

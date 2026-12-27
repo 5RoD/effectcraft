@@ -5,10 +5,15 @@ use super::{EffectcraftApp, PanelKind, Resolution, Value, background_save_params
 const COPY_COMMANDS: &[&str] =
     &["edit.copy", "edit.cut", "edit.copyWithPropertyLinks", "edit.copyWithRelativePropertyLinks", "edit.copyExpressionOnly", "keys.copy", "effect.copy"];
 
-/// A line for the system clipboard naming what EffectCraft copied. The system clipboard must
-/// hold something: with nothing on it, the windowing layer sends no paste event for Ctrl+V.
-fn clipboard_note(s: &effectcraft_engine::Session) -> String {
+/// Text for the system clipboard: copied keyframes and values as After Effects keyframe text,
+/// for other applications (#1908), else a line naming what EffectCraft copied. The system
+/// clipboard must hold something: with nothing on it, the windowing layer sends no paste event
+/// for Ctrl+V. Paste in EffectCraft uses its own clipboard either way.
+fn clipboard_text(s: &effectcraft_engine::Session) -> String {
     let st = &s.state;
+    if let Some(text) = &st.keyframe_text {
+        return text.clone();
+    }
     let n = |n: usize, one: &str, many: &str| format!("EffectCraft: {n} {}", if n == 1 { one } else { many });
     if st.clip_is_keys && !st.key_clipboard.is_empty() {
         n(st.key_clipboard.iter().map(|c| c.keys.len()).sum(), "keyframe", "keyframes")
@@ -16,6 +21,8 @@ fn clipboard_note(s: &effectcraft_engine::Session) -> String {
         n(st.effect_clipboard.len(), "effect", "effects")
     } else if !st.contents_clipboard.is_empty() {
         n(st.contents_clipboard.len(), "shape item", "shape items")
+    } else if !st.mask_clipboard.is_empty() {
+        n(st.mask_clipboard.len(), "mask", "masks")
     } else if st.link_clipboard.is_some() {
         "EffectCraft: property links".into()
     } else {
@@ -23,15 +30,43 @@ fn clipboard_note(s: &effectcraft_engine::Session) -> String {
     }
 }
 
+/// What a command is checked against for leaving the Home screen: the active composition and
+/// the project (its epoch, which a replaced project steps even when its composition has the same
+/// id).
+type HomeMark = (Option<effectcraft_project::ItemId>, u64);
+
+/// The [`HomeMark`] of the session now.
+fn home_mark(app: &EffectcraftApp) -> HomeMark {
+    (app.session.active_comp_id(), app.session.script_ui.project_epoch)
+}
+
+/// A command that opened a composition (an imported After Effects project, a new or opened
+/// project) leaves the Home screen, as the Home screen's own buttons do: it otherwise stayed
+/// over the opened project.
+fn leave_home_if_opened(app: &mut EffectcraftApp, before: HomeMark, ok: bool) {
+    if ok && app.session.active_comp_id().is_some() && home_mark(app) != before {
+        app.ui.start_screen = false;
+    }
+}
+
+/// Runs engine command `id` from a menu, key or the control channel: the status line shows a
+/// failure, Copy commands fill the clipboard, the frontend events it queued run, and a command
+/// that opened a composition leaves the Home screen.
 pub(crate) fn run_engine(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     // Events already queued belong to earlier invocations (`engine.execute` defers them).
     let queued = app.session.events.len();
+    let before = home_mark(app);
     let mut r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
     } else if COPY_COMMANDS.contains(&id) && app.session.state.text_edit.is_none() {
-        ctx.copy_text(clipboard_note(&app.session));
+        ctx.copy_text(clipboard_text(&app.session));
     }
+    if let Ok(result) = &r {
+        app.report_import_errors(id, result);
+    }
+    // Frontend events below may show the Home screen again (Help ▸ In-App Tutorials).
+    leave_home_if_opened(app, before, r.is_ok());
     let events = app.session.drain_events();
     for (index, ev) in events.into_iter().enumerate() {
         match ev {
@@ -182,6 +217,14 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         }
         "app.find" => {
             let timeline = app.ui.focused == PanelKind::Timeline;
+            if let Some(status) = p.get("status").and_then(Value::as_str) {
+                app.ui.project_status = match status {
+                    "all" => crate::state::ProjectStatus::All,
+                    "available" => crate::state::ProjectStatus::Available,
+                    "missing" => crate::state::ProjectStatus::Missing,
+                    _ => return Err("status must be all, available or missing".into()),
+                };
+            }
             if let Some(q) = p.get("query").and_then(Value::as_str) {
                 if timeline {
                     app.ui.timeline.search = q.to_string();
@@ -327,6 +370,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             Value::Null
         }
         "window.saveWorkspace" => {
+            crate::workspace_state::ensure_positions_ready(&app.ui)?;
             let name = app.ui.workspace.clone();
             app.ui.saved_workspaces.insert(name.clone(), app.ui.dock.clone());
             app.store_saved_workspaces()?;
@@ -343,6 +387,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
                 );
                 return Ok(Value::Null);
             };
+            crate::workspace_state::ensure_positions_ready(&app.ui)?;
             app.ui.saved_workspaces.insert(name.clone(), app.ui.dock.clone());
             app.ui.workspace = name.clone();
             app.store_saved_workspaces()?;
@@ -366,6 +411,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             };
             let builtin = crate::dock::WORKSPACES.contains(&name.as_str());
             if p.get("delete").and_then(Value::as_bool) == Some(true) {
+                crate::workspace_state::ensure_positions_ready(&app.ui)?;
                 if app.ui.saved_workspaces.remove(&name).is_none() && !builtin {
                     return Err(format!("no workspace `{name}`"));
                 }
@@ -380,6 +426,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
                 if builtin {
                     return Err(format!("`{name}` is a built-in workspace: save it as a new workspace instead"));
                 }
+                crate::workspace_state::ensure_positions_ready(&app.ui)?;
                 let dock = app.ui.saved_workspaces.remove(&name).ok_or_else(|| format!("no workspace `{name}`"))?;
                 app.ui.saved_workspaces.insert(new.to_string(), dock);
                 if app.ui.workspace == name {
@@ -465,6 +512,15 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             return run_engine(app, ctx, "window.assignWorkspaceShortcut", q);
         }
         "file.interpretFootage" => {
+            // A background import finishing while another dialog waits (the After Effects losses
+            // prompt of the same drop) does not replace it: that dialog's work would be lost. The
+            // footage keeps the default interpretation; the note says where to change it.
+            if app.dialog.is_some() {
+                app.ui.status =
+                    crate::i18n::tr("Imported footage has an unlabeled alpha channel: choose how to interpret it in File ▸ Interpret Footage ▸ Main…")
+                        .to_string();
+                return Ok(Value::Null);
+            }
             // Import ▸ Interpret Unlabeled Alpha As: Ask User.
             if let Some(i) = p.get("item").and_then(Value::as_u64) {
                 app.session.state.project_selection = vec![effectcraft_engine::project::ItemId(i)];
@@ -486,9 +542,41 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             app.ui.home_templates = true;
             Value::Null
         }
-        "effect.manage" | "anim.browsePresets" => {
+        "effect.manage" => {
             app.show_panel(PanelKind::EffectsPresets);
             Value::Null
+        }
+        "anim.browsePresets" => {
+            app.ui.effects_search.clear();
+            app.ui.effects_view.presets = true;
+            app.ui.effects_open.insert("presets".into());
+            ctx.data_mut(|data| data.insert_temp(egui::Id::unique(crate::panels::effects_presets::REVEAL_PRESETS_ID), true));
+            app.show_panel(PanelKind::EffectsPresets);
+            Value::Null
+        }
+        "timeline.revealMask" => {
+            let id = |key: &str| p.get(key).and_then(Value::as_u64).ok_or_else(|| format!("timeline.revealMask: need `{key}` as an unsigned integer"));
+            let (comp, layer, mask, epoch) = (id("comp")?, id("layer")?, id("mask")?, id("projectEpoch")?);
+            if epoch != app.session.script_ui.project_epoch || app.session.active_comp_id().map(|c| c.0) != Some(comp) {
+                return Ok(json!({"revealed": false}));
+            }
+            let masks = app.session.active_comp().and_then(|c| c.layer(effectcraft_engine::project::LayerId(layer))).and_then(|l| l.masks());
+            let Some(masks) = masks.filter(|m| m.groups().any(|g| g.uid == mask && matches!(g.kind, effectcraft_engine::project::GroupKind::Mask { .. })))
+            else {
+                return Ok(json!({"revealed": false}));
+            };
+            let masks_uid = masks.uid;
+            let tl = &mut app.ui.timeline;
+            tl.open_layers.insert(layer);
+            tl.open_groups.extend([masks_uid, mask]);
+            // Add to a shortcut's existing reveal without changing the last pressed shortcut.
+            if let Some(kinds) = tl.layer_reveal.get_mut(&layer).filter(|k| !k.is_empty()) {
+                tl.reveal_props.insert(mask);
+                if !kinds.iter().any(|k| k == "props") {
+                    kinds.push("props".into());
+                }
+            }
+            json!({"revealed": true})
         }
         "timeline.revealProps" => {
             let props = p.get("props").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -532,45 +620,67 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
 pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     enum Ask {
         Folder,
-        Import,
+        /// Footage, or a file with one of these extensions.
+        Import(&'static [&'static str]),
         OpenProject,
-        Save(&'static str),
+        Save(std::borrow::Cow<'static, str>),
         Open(&'static [&'static str]),
+        /// A movie, or a file with one of these extensions.
+        OpenFootage(&'static [&'static str]),
     }
+    // Save As, Save a Copy and Save a Copy As XML start from the open project's file, in its
+    // folder, as After Effects does (#2788); an untitled project starts from Untitled Project.
+    // Save a Copy adds ` copy` (`suffix`): it never writes over the open project's file.
+    let project_as = |suffix: &str, ext: &str| -> std::borrow::Cow<'static, str> {
+        let Some(path) = app.session.path.as_deref().map(std::path::Path::new) else { return format!("Untitled Project{suffix}.{ext}").into() };
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled Project".into());
+        path.with_file_name(format!("{stem}{suffix}.{ext}")).to_string_lossy().into_owned().into()
+    };
     let (key, ask) = match id {
-        "file.import" | "file.importMultiple" => ("paths", Ask::Import),
+        // Projects too, as After Effects' File… takes an .aep: they import as projects
+        // (`run_with_picked`, and `file.import` for EffectCraft projects).
+        "file.import" | "file.importMultiple" => ("paths", Ask::Import(&["aep", "aepx", "ecproj", "ecprojx"])),
         "file.open" => ("path", Ask::OpenProject),
-        "file.save" if app.session.path.is_none() => ("path", Ask::Save("Untitled Project.ecproj")),
-        "file.saveAs" | "file.saveCopy" => ("path", Ask::Save("Untitled Project.ecproj")),
-        "comp.saveFrameAs" => ("path", Ask::Save("Frame.png")),
-        "comp.saveFrameAsPsd" => ("path", Ask::Save("Frame.psd")),
-        "comp.saveFrameAsExr" => ("path", Ask::Save("Frame.exr")),
-        "file.watchFolder" if params.get("stop").is_none() => ("folder", Ask::Save("Watch Folder")),
-        "anim.savePreset" => ("path", Ask::Save("Preset.ecpreset")),
-        "anim.saveNativePreset" => ("path", Ask::Save("Native Motion.ecpreset")),
+        "file.save" if app.session.path.is_none() => ("path", Ask::Save(project_as("", "ecproj"))),
+        "file.saveAs" => ("path", Ask::Save(project_as("", "ecproj"))),
+        "file.saveCopy" => ("path", Ask::Save(project_as(" copy", "ecproj"))),
+        "comp.saveFrameAs" => ("path", Ask::Save("Frame.png".into())),
+        "comp.saveFrameAsPsd" => ("path", Ask::Save("Frame.psd".into())),
+        "comp.saveFrameAsExr" => ("path", Ask::Save("Frame.exr".into())),
+        "file.watchFolder" if params.get("stop").is_none() => ("folder", Ask::Save("Watch Folder".into())),
+        "anim.savePreset" => ("path", Ask::Save("Preset.ecpreset".into())),
+        "anim.saveNativePreset" => ("path", Ask::Save("Native Motion.ecpreset".into())),
         "anim.applyPreset" => ("path", Ask::Open(&["ecpreset", "json"])),
-        "view.exportGuides" => ("path", Ask::Save("Guides.json")),
+        "view.exportGuides" => ("path", Ask::Save("Guides.json".into())),
         "view.importGuides" => ("path", Ask::Open(&["json"])),
-        "keys.easePreset.export" => ("path", Ask::Save("Ease Library.json")),
+        "keys.easePreset.export" => ("path", Ask::Save("Ease Library.json".into())),
         "keys.easePreset.import" if params.get("library").is_none() => ("path", Ask::Open(&["json"])),
-        "file.exportLottie" => ("path", Ask::Save("Animation.json")),
+        "camera.exportBlender" => ("path", Ask::Save("Tracked Scene.py".into())),
+        "file.exportLottie" => ("path", Ask::Save("Animation.json".into())),
+        "file.exportAep" => ("path", Ask::Save("Project.aep".into())),
         "file.importLottie" => ("path", Ask::Open(&["json", "lottie"])),
+        "file.importAep" => ("path", Ask::Open(&["aep", "aepx"])),
         "file.importProject" => ("path", Ask::Open(&["ecproj", "ecprojx"])),
         "file.importTimeline" => ("path", Ask::Open(&["xml", "fcpxml", "otio", "edl", "aaf", "omf"])),
-        "render.saveCurrentPreview" => ("path", Ask::Save("Preview.mp4")),
-        "file.runScript" if params.get("name").is_none() => ("path", Ask::Open(&["jsx", "js", "jsonl", "json", "txt"])),
+        "render.saveCurrentPreview" => ("path", Ask::Save("Preview.mp4".into())),
+        "file.runScript" if params.get("name").is_none() && params.get("recent").is_none() => ("path", Ask::Open(&["jsx", "js", "jsonl", "json", "txt"])),
         "file.installScript" | "file.installScriptUIPanel" => ("path", Ask::Open(&["jsx", "js"])),
         "effect.plugins.load" if params.get("folder").is_none() => ("path", Ask::Open(&["wasm", "wat"])),
-        "file.replaceFootage" => ("path", Ask::Import),
+        "effect.plugins.install" if params.get("bundle").is_some() => ("folder", Ask::Folder),
+        "effect.plugins.install" if params.get("folder").is_none() && params.get("path").is_none() => ("path", Ask::Open(&["wasm"])),
+        "effect.helpers.load" => ("path", Ask::Folder),
+        "file.replaceFootage" => ("path", Ask::Import(&[])),
         "file.relinkFootage" => ("folder", Ask::Folder),
-        "file.collectFiles" => ("folder", Ask::Save("Collected Files")),
-        "file.saveCopyAsXml" => ("path", Ask::Save("Untitled Project.ecprojx")),
-        "keys.rpfCameraImport" => ("path", Ask::Open(&["json", "csv", "txt"])),
-        "essential.exportTemplate" => ("path", Ask::Save("Template.ectemplate")),
-        "essential.importTemplate" => ("path", Ask::Open(&["ectemplate"])),
-        "file.setProxy" => {
-            ("path", Ask::Open(&["mp4", "mov", "m4v", "mkv", "webm", "mxf", "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "exr"]))
+        "file.collectFiles" => ("folder", Ask::Save("Collected Files".into())),
+        // An open XML project gets ` copy` too: the copy never writes over the open file.
+        "file.saveCopyAsXml" => {
+            let xml = app.session.path.as_deref().and_then(|p| std::path::Path::new(p).extension()).is_some_and(|e| e.eq_ignore_ascii_case("ecprojx"));
+            ("path", Ask::Save(project_as(if xml { " copy" } else { "" }, "ecprojx")))
         }
+        "keys.rpfCameraImport" => ("path", Ask::Open(&["json", "csv", "txt"])),
+        "essential.exportTemplate" => ("path", Ask::Save("Template.ectemplate".into())),
+        "essential.importTemplate" => ("path", Ask::Open(&["ectemplate"])),
+        "file.setProxy" => ("path", Ask::OpenFootage(&["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "tga", "exr"])),
         _ => return None,
     };
     if params.get(key).is_some()
@@ -581,10 +691,15 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
     {
         return None;
     }
+    // Importable files besides movies.
     const MEDIA: &[&str] = &[
-        "mp4", "mov", "m4v", "mkv", "webm", "mxf", "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "dpx", "cin", "wav", "aif", "aiff", "mp3",
-        "flac", "ogg", "opus", "svg", "pdf", "ai", "eps", "psd", "psb", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
+        "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "dpx", "cin", "wav", "aif", "aiff", "mp3", "flac", "ogg", "opus", "svg", "pdf", "ai",
+        "eps", "psd", "psb", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
     ];
+    // VectorCraft documents, read through the PDF they carry.
+    let media = [MEDIA, &["vectorcraft"]].concat();
+    let footage = |more: &[&'static str]| effectcraft_project::VIDEO_EXTENSIONS.iter().chain(more).copied().collect::<Vec<_>>();
+    let importable = |more: &[&'static str]| footage(&media).into_iter().chain(more.iter().copied()).collect::<Vec<_>>();
     // A host whose blocking dialogs are unsafe inside this frame shows the dialog without
     // blocking — macOS: the nested event loop re-entered winit's handler on a drag over the
     // window and aborted the app (#511); Linux: the desktop portal's answer never gets pumped,
@@ -593,13 +708,14 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
     if let Some(spawn) = app.hooks.file_dialog_async.as_ref() {
         let request = match ask {
             Ask::Folder => crate::FileDialog::Folder,
-            Ask::Import => crate::FileDialog::Open { exts: MEDIA.iter().map(|e| e.to_string()).collect(), many: key == "paths" },
+            Ask::Import(more) => crate::FileDialog::Open { exts: importable(more).iter().map(|e| e.to_string()).collect(), many: key == "paths" },
             Ask::OpenProject => crate::FileDialog::OpenProject,
             Ask::Open(exts) => crate::FileDialog::Open { exts: exts.iter().map(|e| e.to_string()).collect(), many: false },
-            Ask::Save(default) => crate::FileDialog::save(default),
+            Ask::OpenFootage(more) => crate::FileDialog::Open { exts: footage(more).iter().map(|e| e.to_string()).collect(), many: false },
+            Ask::Save(default) => crate::FileDialog::save(&default),
         };
         let tx = app.dialog_answers.0.clone();
-        let answer = crate::DialogAnswer { command: id.to_string(), key, params: params.clone(), paths: Vec::new() };
+        let answer = crate::DialogAnswer { command: id.to_string(), key, params: params.clone(), paths: Ok(Vec::new()) };
         app.file_dialogs.opened();
         spawn(
             request,
@@ -614,9 +730,9 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
             let Some(f) = app.hooks.pick_folder.as_ref() else { return Some(Err("no folder dialog available (pass `folder`)".into())) };
             f().map(Value::from)
         }
-        Ask::Import => {
+        Ask::Import(more) => {
             let Some(f) = app.hooks.pick_files.as_ref() else { return Some(Err("no file dialog available (pass `paths`)".into())) };
-            picked_value(key, f(MEDIA))
+            picked_value(key, f(&importable(more)))
         }
         Ask::OpenProject => {
             let Some(f) = app.hooks.pick_open_project.as_ref() else { return Some(Err("no file dialog available (pass `path`)".into())) };
@@ -626,8 +742,12 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
             let Some(f) = app.hooks.pick_files.as_ref() else { return Some(Err("no file dialog available (pass `path`)".into())) };
             f(exts).first().map(|s| json!(s))
         }
+        Ask::OpenFootage(more) => {
+            let Some(f) = app.hooks.pick_files.as_ref() else { return Some(Err("no file dialog available (pass `path`)".into())) };
+            f(&footage(more)).first().map(|s| json!(s))
+        }
         Ask::Save(default) => {
-            let Some(picked) = app.hooks.save_dialog(default) else { return Some(Err("no file dialog available (pass `path`)".into())) };
+            let Some(picked) = app.hooks.save_dialog(&default) else { return Some(Err("no file dialog available (pass `path`)".into())) };
             picked.map(|s| json!(s))
         }
     };
@@ -645,16 +765,78 @@ fn picked_value(key: &str, paths: Vec<String>) -> Option<Value> {
 }
 
 /// A file dialog shown without blocking ([`crate::Hooks::file_dialog_async`]) answered: run its
-/// command with the picked path (nothing when it was cancelled).
+/// command with the picked path (nothing when it was cancelled). A dialog that couldn't open
+/// says why in the status line, and the command doesn't run (#3084).
 pub(crate) fn dialog_answered(app: &mut EffectcraftApp, answer: crate::DialogAnswer) {
-    let Some(v) = picked_value(answer.key, answer.paths) else { return };
-    if let Err(e) = run_with_picked(app, &answer.command, answer.key, &answer.params, v) {
-        app.ui.status = e;
+    let paths = match answer.paths {
+        Ok(paths) => paths,
+        // The host logged it.
+        Err(e) => {
+            app.ui.status = e;
+            return;
+        }
+    };
+    let Some(v) = picked_value(answer.key, paths) else { return };
+    match run_with_picked(app, &answer.command, answer.key, &answer.params, v) {
+        Ok(result) => show_command_result_errors(app, &answer.command, &result),
+        Err(e) => app.ui.status = e,
+    }
+}
+
+/// A successful command can still report per-item problems in an `errors` array (Effect ▸
+/// Install Effect Plug-in Bundle does): show a short, readable report in the status line,
+/// without turning the success into an error. The full structured array stays in the result
+/// for scripts; the status line is single-line and short-lived, so it lists the first few
+/// problems and counts the rest instead of printing raw JSON.
+pub(crate) fn show_result_errors(app: &mut EffectcraftApp, result: &Value) {
+    let Some(errors) = result.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) else { return };
+    let parts: Vec<String> = errors
+        .iter()
+        .map(|e| match (e.get("file").and_then(Value::as_str), e.get("error").and_then(Value::as_str)) {
+            (Some(file), Some(error)) => format!("{file}: {error}"),
+            (_, Some(error)) => error.to_string(),
+            // A plain message (`file.import`'s errors) reads as itself, not as quoted JSON.
+            _ => e.as_str().map_or_else(|| e.to_string(), str::to_string),
+        })
+        .collect();
+    let mut msg = parts.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+    if parts.len() > 3 {
+        msg.push_str(&format!("; +{} more", parts.len() - 3));
+    }
+    app.ui.status = msg;
+}
+
+/// [`show_result_errors`] for the result of command `id`. An import has already queued its
+/// details with the shorter status `report_import_errors` set; this status reports the same
+/// errors in its place, so the details move to it and dismissing it still acknowledges them.
+pub(crate) fn show_command_result_errors(app: &mut EffectcraftApp, id: &str, result: &Value) {
+    show_result_errors_after_import(app, matches!(id, "file.import" | "file.importMultiple"), result);
+}
+
+/// [`show_result_errors`]; when `reported` is set, `report_import_errors` has just queued the
+/// details of the import whose result this is, last, with the status shown before this call.
+fn show_result_errors_after_import(app: &mut EffectcraftApp, reported: bool, result: &Value) {
+    let previous = app.ui.status.clone();
+    show_result_errors(app, result);
+    if reported
+        && app.ui.status != previous
+        && let Some(toast) = app.error_toasts.back_mut().filter(|toast| toast.reported_by(&previous))
+    {
+        app.ui.status = crate::ErrorToast::bounded_text([app.ui.status.as_str()]);
+        toast.restate(&app.ui.status);
     }
 }
 
 /// Run command `id` with the path picked for it in parameter `key`.
 fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value, v: Value) -> Result<Value, String> {
+    if matches!(id, "file.import" | "file.importMultiple")
+        && let Some(picked) = v.as_array()
+        && picked.iter().filter_map(Value::as_str).any(effectcraft_engine::commands::is_aep_path)
+    {
+        let (aep, rest): (Vec<String>, Vec<String>) =
+            picked.iter().filter_map(Value::as_str).map(str::to_string).partition(|p| effectcraft_engine::commands::is_aep_path(p));
+        return import_picked_with_aep(app, id, key, params, aep, rest);
+    }
     let mut p = params.as_object().cloned().unwrap_or_default();
     p.insert(key.to_string(), v);
     // Picked files import in the background, with the Importing card showing progress (#270).
@@ -662,22 +844,96 @@ fn run_with_picked(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value
         p.insert("background".into(), Value::Bool(true));
     }
     // Photoshop files ask how to import them first; numbered stills whether to import them as an
-    // image sequence.
+    // image sequence. Not while the losses prompt of an After Effects project picked with them
+    // shows: one dialog at a time, so they import with the defaults.
     let picked = Value::Object(p.clone());
-    if id == "file.import" && crate::panels::dialogs::open_form(app, id, &picked)
-        || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked)
+    let asking = crate::panels::aep_losses::asking(app);
+    if !asking
+        && (id == "file.import" && crate::panels::dialogs::open_form(app, id, &picked)
+            || matches!(id, "file.import" | "file.importMultiple") && crate::panels::forms::open_import_sequence(app, &picked))
     {
         return Ok(json!({"dialog": id}));
+    }
+    // An After Effects import that loses something asks first (`panels::aep_losses`).
+    match crate::panels::aep_losses::guard(app, id, &picked) {
+        Ok(true) => return Ok(json!({"dialog": id})),
+        Ok(false) => {}
+        Err(e) => {
+            app.ui.status = e.clone();
+            return Err(e);
+        }
     }
     // Save (untitled) becomes Save As.
     let id = if id == "file.save" { "file.saveAs" } else { id };
     let mut params = Value::Object(p);
     background_save_params(app, id, &mut params);
+    let before = home_mark(app);
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     if let Err(e) = &r {
         app.ui.status = e.clone();
     }
+    if let Ok(result) = &r {
+        app.report_import_errors(id, result);
+    }
+    leave_home_if_opened(app, before, r.is_ok());
     r
+}
+
+/// Import After Effects projects dropped or picked together, as File ▸ Import ▸ Adobe After
+/// Effects Project… does each: one that would lose parts asks first (the losses prompt), and the
+/// ones after it wait in its queue until it is answered (`panels::aep_losses`). Returns the errors
+/// of those that could not be imported; each names its file.
+pub(crate) fn import_aep_projects(app: &mut EffectcraftApp, paths: Vec<String>) -> Vec<String> {
+    let mut errors = Vec::new();
+    // An unanswered prompt's projects go first.
+    let mut paths = crate::panels::aep_losses::take_unanswered(app).into_iter().chain(paths);
+    while let Some(path) = paths.next() {
+        if crate::panels::aep_losses::asking(app) {
+            let queue = &mut app.dialog_state.aep_losses.queue;
+            queue.push(path);
+            queue.extend(paths);
+            break;
+        }
+        if let Err(e) = run_with_picked(app, "file.importAep", "path", &json!({}), json!(path)) {
+            errors.push(e);
+        }
+    }
+    errors
+}
+
+/// File ▸ Import ▸ File… with After Effects projects picked: they import first, as projects
+/// ([`import_aep_projects`]), then the other files as footage. Their errors lead the result's
+/// `errors` and the status line (callers of the blocking dialog drop the result), or the message
+/// when the footage import failed.
+fn import_picked_with_aep(app: &mut EffectcraftApp, id: &str, key: &str, params: &Value, aep: Vec<String>, rest: Vec<String>) -> Result<Value, String> {
+    let errors = import_aep_projects(app, aep);
+    let r = if !rest.is_empty() {
+        run_with_picked(app, id, key, params, json!(rest))
+    } else if crate::panels::aep_losses::asking(app) {
+        Ok(json!({"dialog": "aepLosses"}))
+    } else {
+        Ok(json!({}))
+    };
+    if errors.is_empty() {
+        return r;
+    }
+    match r {
+        Ok(mut result) => {
+            if !result.is_object() {
+                result = json!({"result": result});
+            }
+            let own = result.get("errors").and_then(Value::as_array).cloned().unwrap_or_default();
+            let reported = !own.is_empty();
+            result["errors"] = Value::Array(errors.into_iter().map(Value::from).chain(own).collect());
+            show_result_errors_after_import(app, reported, &result);
+            Ok(result)
+        }
+        Err(e) => {
+            let message = format!("{}; {e}", errors.join("; "));
+            app.ui.status = message.clone();
+            Err(message)
+        }
+    }
 }
 
 /// View ▸ Zoom In / Zoom Out: the next standard magnification (as a share of screen pixels, so

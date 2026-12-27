@@ -115,7 +115,7 @@ pub fn centroid(img: &Img, f: impl Fn(&image::Rgba<u8>) -> bool) -> Option<(f64,
             n += 1.0;
         }
     }
-    (n > 0.0).then(|| (sx / n, sy / n))
+    if n > 0.0 { Some((sx / n, sy / n)) } else { None }
 }
 
 pub fn luma(p: &image::Rgba<u8>) -> f64 {

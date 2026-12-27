@@ -1,7 +1,10 @@
 //! Time effects through the renderer: neighbouring frames via `EffectHost::self_at`, and the
 //! layer cache staying correct while scrubbing.
 
+use std::sync::Arc;
+
 use effectcraft_color::Label;
+use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
 use effectcraft_keyframe::{Keyframe, ShapePath, Value};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Comp, ItemId, ItemKind, LayerSource, MaskMode, Project, Solid};
@@ -52,7 +55,7 @@ fn exact_effect_host_preserves_boundaries_neighbour_ticks_and_float_ulp_inputs()
                 seconds = seconds.next_up();
             }
             for time in times {
-                let ctx = crate::EvalCtx { project: &p, comp_id: cid, comp, time: comp.layers[0].comp_time(time), expr: None, footage: None };
+                let ctx = crate::EvalCtx::new(&p, cid, comp, comp.layers[0].comp_time(time));
                 let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &comp.layers[0], origin: [0.0; 2], index: 0, original: None };
                 assert_eq!(host.time_ticks(), Some((time, ctx.time)));
                 source.0.lock().unwrap().clear();
@@ -228,7 +231,7 @@ fn timewarp_native_rate_integration_keeps_ticks_and_evaluates_expressions_in_lay
         r.expr = expr;
         let comp = project.comp(cid).unwrap();
         let layer = &comp.layers[0];
-        let ctx = crate::EvalCtx { project, comp_id: cid, comp, time: layer.comp_time(at), expr, footage: None };
+        let ctx = crate::EvalCtx { expr, ..crate::EvalCtx::new(project, cid, comp, layer.comp_time(at)) };
         let host = crate::FxHost { r: &r, ctx: &ctx, layer, origin: [0.0; 2], index: 0, original: None };
         host.integrated_time("speed", 100.0, at).unwrap()
     };
@@ -258,6 +261,21 @@ fn timewarp_native_rate_integration_keeps_ticks_and_evaluates_expressions_in_lay
         assert!((actual.0 - expected.0).abs() <= 2, "expression area {seconds}: {actual:?} != {expected:?}");
     }
     assert!(run(&project, None, Tick::from_seconds_f64(1.0)).unwrap_err().contains("expression evaluator"));
+
+    let rate = project.comp_mut(cid).unwrap().layers[0].props.prop_mut("effects/#1/speed").unwrap();
+    rate.expr = None;
+    let tick = Tick::from_seconds_f64;
+    rate.keys = vec![
+        Keyframe::new(tick(-2.0), Value::Scalar(50.0)).hold(),
+        Keyframe::new(tick(-1.03), Value::Scalar(100.0)).hold(),
+        Keyframe::new(tick(1.03), Value::Scalar(50.0)).hold(),
+    ];
+    for (at, expected) in [(-2.0, -1.515), (1.2, 1.115), (2.0, 1.515)] {
+        assert_eq!(run(&project, None, tick(at)).unwrap(), tick(expected));
+    }
+    let rate = project.comp_mut(cid).unwrap().layers[0].props.prop_mut("effects/#1/speed").unwrap();
+    rate.keys[0].value = Value::Scalar(f64::NAN);
+    assert!(run(&project, None, tick(-2.0)).is_err(), "non-finite keyed Speed must return an error");
 }
 
 #[test]
@@ -350,7 +368,17 @@ fn input_keys_ignore_later_effects() {
     }
     let key = |p: &Project| {
         let comp = p.comp(cid).unwrap();
-        let ctx = crate::EvalCtx { project: p, comp_id: cid, comp, time: Tick::from_seconds_f64(0.5), expr: None, footage: None };
+        let ctx = crate::EvalCtx {
+            project: p,
+            comp_id: cid,
+            comp,
+            time: Tick::from_seconds_f64(0.5),
+            expr: None,
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
         let l = &comp.layers[0];
         (crate::cache::input_key(&ctx, l, 1.0, false, false, 1), crate::cache::input_key(&ctx, l, 1.0, false, false, 2))
     };
@@ -402,4 +430,90 @@ fn timewarp_processed_input_retains_preceding_effects_and_applies_later_effects_
             );
         }
     }
+}
+
+/// A plug-in that reads the layer's neighbouring frames (WebAssembly ABI 2) makes its layer's
+/// cache key depend on the layer time, even when the source and every property are static. A
+/// plug-in that does not keeps the old key (#1977: a static layer stays cached across a scrub).
+#[test]
+fn abi2_plugin_layers_key_on_layer_time() {
+    struct NeighbourReader {
+        m: PluginManifest,
+    }
+
+    impl EffectPlugin for NeighbourReader {
+        fn manifest(&self) -> &PluginManifest {
+            &self.m
+        }
+
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn reads_other_times(&self) -> bool {
+            true
+        }
+    }
+
+    struct Plain {
+        m: PluginManifest,
+    }
+
+    impl EffectPlugin for Plain {
+        fn manifest(&self) -> &PluginManifest {
+            &self.m
+        }
+
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A static white solid with one plug-in effect, registered by `plugin`.
+    fn plugin_scene(plugin: Arc<dyn EffectPlugin>) -> (Project, ItemId) {
+        let mut p = Project::default();
+        let comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+        let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+        let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 200, height: 100, pixel_aspect: 1.0 }));
+        let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (200, 100), None);
+        let spec = register_plugin(plugin).unwrap();
+        let mut next = p.next_id;
+        let g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [200.0, 100.0]);
+        p.next_id = next;
+        l.props.sub_mut("effects").unwrap().children.push(g.into());
+        p.comp_mut(cid).unwrap().layers.push(l);
+        (p, cid)
+    }
+
+    fn key(p: &Project, cid: ItemId, t: f64) -> Option<u64> {
+        let comp = p.comp(cid).unwrap();
+        let ctx = crate::EvalCtx {
+            project: p,
+            comp_id: cid,
+            comp,
+            time: Tick::from_seconds_f64(t),
+            expr: None,
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        crate::cache::layer_key(&ctx, &comp.layers[0], 1.0, false, false)
+    }
+
+    let manifest = |id: &str| PluginManifest {
+        api: 2,
+        id: id.into(),
+        name: "Key".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: vec![],
+    };
+
+    let (plain, c1) = plugin_scene(Arc::new(Plain { m: manifest("org.test.render.time-key.plain") }));
+    assert_eq!(key(&plain, c1, 0.25), key(&plain, c1, 0.5), "a plain plug-in keeps the old key");
+    let (reader, c2) = plugin_scene(Arc::new(NeighbourReader { m: manifest("org.test.render.time-key.reader") }));
+    assert_ne!(key(&reader, c2, 0.25), key(&reader, c2, 0.5), "an ABI 2 plug-in keys on the layer time");
 }
